@@ -43,6 +43,13 @@ if [ "${1:-raw}" = wasm ]; then
   echo "RUSTUP_HOME=$wasm/rustup" >> "$GITHUB_ENV"
 fi
 fi
+# Slots on one VM share /tmp under different Unix users, so a fixed /tmp name created by another
+# slot is not writable. Each slot runs one job at a time, so it owns and empties its own directory.
+# /tmp/<slot> keeps Unix socket paths short; a directory under RUNNER_TEMP can exceed their limit.
+job_tmp="/tmp/$CI_SLOT"
+rm -rf "$job_tmp"
+mkdir -m 700 "$job_tmp"
+echo "TMPDIR=$job_tmp" >> "$GITHUB_ENV"
 # Docker authentication and builder metadata are per job. The remote driver
 # owns no daemon: removing this client never deletes the worker's build cache.
 docker_config="$RUNNER_TEMP/incus-docker-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
