@@ -289,6 +289,34 @@ function buildInto(
 	// `--ignore-scripts`      => skip native rebuilds: the VM cannot run
 	//                            host-native binaries, and this keeps fixture
 	//                            setup to a few seconds.
+	try {
+		runPnpmDeploy(repoRoot, packageName, staging);
+	} catch (error) {
+		const output = (error as { stdout?: Buffer; stderr?: Buffer }) ?? {};
+		throw new Error(
+			`flat node_modules fixture: pnpm deploy failed for ${packageName}\n` +
+				`${output.stdout?.toString("utf8") ?? ""}${output.stderr?.toString("utf8") ?? ""}`,
+			{ cause: error },
+		);
+	}
+
+	const stagedModules = join(staging, "node_modules");
+	if (!existsSync(stagedModules)) {
+		throw new Error(
+			`flat node_modules fixture: pnpm deploy produced no node_modules for ${packageName}`,
+		);
+	}
+	stripEscapingSymlinks(stagedModules);
+
+	renameSync(staging, target);
+	writeFileSync(join(target, ".ready"), `${fixtureFingerprint}\n`);
+}
+
+function runPnpmDeploy(
+	repoRoot: string,
+	packageName: string,
+	staging: string,
+): void {
 	execFileSync(
 		"pnpm",
 		[
@@ -303,15 +331,4 @@ function buildInto(
 		],
 		{ cwd: repoRoot, stdio: "pipe" },
 	);
-
-	const stagedModules = join(staging, "node_modules");
-	if (!existsSync(stagedModules)) {
-		throw new Error(
-			`flat node_modules fixture: pnpm deploy produced no node_modules for ${packageName}`,
-		);
-	}
-	stripEscapingSymlinks(stagedModules);
-
-	renameSync(staging, target);
-	writeFileSync(join(target, ".ready"), `${fixtureFingerprint}\n`);
 }

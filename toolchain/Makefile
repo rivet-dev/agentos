@@ -99,7 +99,8 @@ pr-commands:
 	$(MAKE) wasm \
 		COMMAND_NAMES="$(PR_COMMAND_NAMES)" \
 		COMMAND_PACKAGES="$(PR_COMMAND_PACKAGES)"
-	$(MAKE) -C c $(PR_C_BUILD_TARGETS) install COMMANDS="$(PR_C_COMMANDS)"
+	$(MAKE) -C c $(PR_C_BUILD_TARGETS)
+	$(MAKE) -C c install COMMANDS="$(PR_C_COMMANDS)"
 
 c/vendor/wasi-sdk/bin/clang:
 	$(MAKE) -C c wasi-sdk
@@ -134,14 +135,15 @@ RUST_STD_SRC = $(shell rustc --print sysroot)/lib/rustlib/src/rust
 
 # Vendor dependencies from crates.io into vendor/ (includes std deps for -Z build-std)
 vendor:
-	@if [ ! -d vendor ]; then \
+	@if [ ! -s vendor/.ci-vendor-complete ] || [ ! -s .cargo/config.toml ]; then \
 		echo "Vendoring dependencies (including std library deps)..."; \
 		mkdir -p .cargo; \
 		cargo vendor \
 			--sync "$(RUST_STD_SRC)/library/std/Cargo.toml" \
 			--sync "$(RUST_STD_SRC)/library/test/Cargo.toml" \
 			--sync test-programs/fd-mapping-contract/Cargo.toml \
-			vendor > .cargo/config.toml; \
+			vendor > .cargo/config.toml && \
+			printf 'complete\n' > vendor/.ci-vendor-complete; \
 	else \
 		echo "vendor/ exists — skipping (run 'make clean-vendor' to re-vendor)"; \
 	fi
