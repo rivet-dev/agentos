@@ -411,9 +411,8 @@ fn bounded_pr_corpus_includes_c_backed_coreutils_commands() {
     assert!(
         toolchain.contains("PR_C_COMMANDS := mknod getconf")
             && toolchain.contains("PR_C_BUILD_TARGETS := $(addprefix build/,$(PR_C_COMMANDS))")
-            && toolchain.contains(
-                "$(MAKE) -C c $(PR_C_BUILD_TARGETS) install COMMANDS=\"$(PR_C_COMMANDS)\""
-            ),
+            && toolchain.contains("$(MAKE) -C c $(PR_C_BUILD_TARGETS)\n")
+            && toolchain.contains("$(MAKE) -C c install COMMANDS=\"$(PR_C_COMMANDS)\""),
         "the bounded PR corpus must build every C-backed command in the coreutils manifest"
     );
     assert!(

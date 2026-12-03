@@ -99,7 +99,8 @@ pr-commands:
 	$(MAKE) wasm \
 		COMMAND_NAMES="$(PR_COMMAND_NAMES)" \
 		COMMAND_PACKAGES="$(PR_COMMAND_PACKAGES)"
-	$(MAKE) -C c $(PR_C_BUILD_TARGETS) install COMMANDS="$(PR_C_COMMANDS)"
+	$(MAKE) -C c $(PR_C_BUILD_TARGETS)
+	$(MAKE) -C c install COMMANDS="$(PR_C_COMMANDS)"
 
 c/vendor/wasi-sdk/bin/clang:
 	$(MAKE) -C c wasi-sdk
