@@ -50,6 +50,9 @@ job_tmp="/tmp/$CI_SLOT"
 rm -rf "$job_tmp"
 mkdir -m 700 "$job_tmp"
 echo "TMPDIR=$job_tmp" >> "$GITHUB_ENV"
+# pnpm deploy resolves a fixture target outside the workspace from the wrong directory, which from
+# this checkout under root-owned /srv/ci means /srv/ci/tmp. A root inside the checkout stays writable.
+echo "AGENTOS_FLAT_FIXTURE_CACHE_ROOT=$GITHUB_WORKSPACE/node_modules/.cache/agentos-flat-fixtures" >> "$GITHUB_ENV"
 # Docker authentication and builder metadata are per job. The remote driver
 # owns no daemon: removing this client never deletes the worker's build cache.
 docker_config="$RUNNER_TEMP/incus-docker-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
