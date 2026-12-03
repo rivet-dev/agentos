@@ -80,12 +80,12 @@ jobs:
             --exclude='software/*/dist/package' \
             --exclude='software/*/dist/package.tar' \
             --exclude='software/*/dist/package.aospkg' \
-            -czf /tmp/agentos-js-dist.tar.gz \
+            -czf "$RUNNER_TEMP/agentos-js-dist.tar.gz" \
             packages/*/dist software/*/dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: js-dist
-          path: /tmp/agentos-js-dist.tar.gz
+          path: ${{ runner.temp }}/agentos-js-dist.tar.gz
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
@@ -200,7 +200,7 @@ jobs:
             build
           mapfile -t default_packages < <(node -e 'for (const name of require("./software/default-software.json")) console.log(`software/${name}/dist/package.aospkg`)')
           for artifact in "${default_packages[@]}"; do test -s "$artifact" || exit 1; done
-          tar -czf /tmp/agentos-default-software.tar.gz "${default_packages[@]}"
+          tar -czf "$RUNNER_TEMP/agentos-default-software.tar.gz" "${default_packages[@]}"
       - name: Package pinned software build inputs
         if: steps.wasm-outputs.outputs.cache-matched-key == '' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'aggregate-ci'))
         run: |
@@ -275,7 +275,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: default-software
-          path: /tmp/agentos-default-software.tar.gz
+          path: ${{ runner.temp }}/agentos-default-software.tar.gz
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
