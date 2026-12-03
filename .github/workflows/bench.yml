@@ -17,11 +17,10 @@ jobs:
       actions: read
     name: Runtime benchmark gate
     if: github.event_name != 'pull_request' || github.base_ref == 'main' || contains(github.event.pull_request.labels.*.name, 'aggregate-ci')
-    runs-on: >-
-      ${{ github.repository == 'rivet-dev/agentos'
-          && (github.ref == 'refs/heads/main'
-              || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
-          && fromJSON('["self-hosted","incus-heavy"]') || 'ubuntu-latest' }}
+    # A timing gate needs a quiet, consistent machine. Incus slots share CPUs and disks with other
+    # jobs (fs_write_big measured 2.95x the baseline there), so every event uses the hosted runner
+    # that the nightly baseline run already passes on.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
