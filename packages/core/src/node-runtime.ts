@@ -84,15 +84,33 @@ const REPO_COMMANDS_DIR = path.join(
 );
 
 /**
- * Commands vendored into the published `@rivet-dev/agentos` package by
- * `scripts/copy-wasm-commands.mjs` (listed in `files` as `commands`). This is
- * the directory a real `npm install agentos` resolves: from the compiled
- * `dist/node-runtime.js` it sits at `<package>/commands`. This is the analogue
- * of how the sidecar binary ships inside `@rivet-dev/agentos-sidecar`.
+ * Flat copy of the command build output that `scripts/copy-wasm-commands.mjs`
+ * stages at `packages/core/commands` for tests and CI in a repository
+ * checkout. It is not published: the npm package ships the default software
+ * as `.aospkg` files under `dist/default-software` instead.
  */
-const BUNDLED_COMMANDS_DIR = fileURLToPath(
+const STAGED_COMMANDS_DIR = fileURLToPath(
 	new URL("../commands", import.meta.url),
 );
+
+/**
+ * Thrown when {@link NodeRuntime.create} has no WASM command directory. The
+ * published `@rivet-dev/agentos` package does not bundle loose command
+ * binaries, so installed copies must name one explicitly.
+ */
+export class WasmCommandsNotFoundError extends Error {
+	constructor(readonly searched: readonly string[]) {
+		super(
+			"NodeRuntime needs a directory of WASM command binaries that provides the " +
+				"guest `sh`, and none was found. The published @rivet-dev/agentos package " +
+				"does not bundle them. Pass `commandsDir`, set AGENTOS_WASM_COMMANDS_DIR, " +
+				"or build them in a repository checkout with `just tools-rebuild`. " +
+				"`AgentOs.create()` boots with the bundled default software instead. " +
+				`Searched: ${searched.join(", ")}`,
+		);
+		this.name = "WasmCommandsNotFoundError";
+	}
+}
 
 /**
  * Resolve the directory holding the WASM command binaries (the source of the
@@ -101,11 +119,11 @@ const BUNDLED_COMMANDS_DIR = fileURLToPath(
  *   1. explicit `commandsDir` option,
  *   2. `AGENTOS_WASM_COMMANDS_DIR` env var,
  *   3. the in-repo build output (developer checkout), when present,
- *   4. the commands vendored into the installed package (published installs).
+ *   4. the copy staged at `packages/core/commands` (repository tests and CI).
  *
- * The in-repo path wins over the bundled copy so local development picks up
- * freshly built commands without re-vendoring. A fresh `npm install` has no
- * in-repo path, so it falls through to the bundled copy.
+ * The in-repo path wins over the staged copy so local development picks up
+ * freshly built commands without re-staging. A published install has neither
+ * and throws {@link WasmCommandsNotFoundError}.
  */
 export function resolveNodeRuntimeCommandsDir(explicit?: string): string {
 	if (explicit !== undefined) {
@@ -115,10 +133,12 @@ export function resolveNodeRuntimeCommandsDir(explicit?: string): string {
 	if (fromEnv) {
 		return fromEnv;
 	}
-	if (existsSync(REPO_COMMANDS_DIR)) {
-		return REPO_COMMANDS_DIR;
+	const candidates = [REPO_COMMANDS_DIR, STAGED_COMMANDS_DIR];
+	const found = candidates.find((candidate) => existsSync(candidate));
+	if (found === undefined) {
+		throw new WasmCommandsNotFoundError(candidates);
 	}
-	return BUNDLED_COMMANDS_DIR;
+	return found;
 }
 
 /**
@@ -159,9 +179,10 @@ export interface NodeRuntimeCreateOptions<
 	/**
 	 * Override the directory containing the WASM command binaries (the source of
 	 * the guest `sh`). When unset, resolution falls back through the
-	 * `AGENTOS_WASM_COMMANDS_DIR` environment variable, the in-repo build
-	 * output (developer checkouts), then the commands vendored into the installed
-	 * `@rivet-dev/agentos` package (published installs).
+	 * `AGENTOS_WASM_COMMANDS_DIR` environment variable, then the in-repo build
+	 * output or staged copy (repository checkouts). The published
+	 * `@rivet-dev/agentos` package does not bundle these binaries, so installed
+	 * copies must set this option or the environment variable.
 	 */
 	commandsDir?: string;
 	/**

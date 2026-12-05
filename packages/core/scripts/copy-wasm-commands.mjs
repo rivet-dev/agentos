@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 
 /**
- * Vendor the WASM command binaries into `@rivet-dev/agentos` so
- * they ship inside the published tarball. Source aliases are dereferenced
- * because npm does not preserve this command tree's symlinks.
+ * Stage a flat copy of the WASM command binaries at `packages/core/commands`
+ * for repository tests, benchmarks, and CI artifacts. The directory is not
+ * published: `@rivet-dev/agentos` ships the default software as `.aospkg`
+ * files instead. Source aliases are dereferenced so the copy survives artifact
+ * upload, which does not preserve this command tree's symlinks.
  */
 
 import {
@@ -189,7 +191,7 @@ export function copyWasmCommands({
 		const message =
 			`WASM commands not found at ${sourceDir} and none vendored at ${destDir}. ` +
 			"Build them with `make -C toolchain commands` (or drop a prebuilt " +
-			"commands artifact into the package) before packing so they ship in the tarball.";
+			"commands artifact into packages/core/commands) before running tests that need them.";
 		if (requireCommands) {
 			throw new Error(message);
 		}
@@ -216,7 +218,7 @@ export function copyWasmCommands({
 		copyFileSync(sourcePath, path.join(destDir, name));
 	}
 
-	// The published tree must contain every source basename exactly once and no
+	// The staged tree must contain every source basename exactly once and no
 	// symlinks. This also catches future non-flat or unsupported command entries.
 	const destFiles = commandFiles(destDir, { requireRealFiles: true });
 	assertSameBasenames(sourceFiles, destFiles);
