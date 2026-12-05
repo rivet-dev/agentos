@@ -480,7 +480,6 @@ jobs:
           pnpm --filter=publish exec tsx src/ci/bin.ts bump-versions \
             --version "$VERSION" \
             --version-only
-      - run: node packages/core/scripts/copy-wasm-commands.mjs --require
       - name: Build TypeScript packages
         env:
           AGENTOS_SKIP_NATIVE_META_BUILD: "1"
