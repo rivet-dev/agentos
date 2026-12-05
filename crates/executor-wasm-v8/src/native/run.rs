@@ -17,8 +17,8 @@ use agentos_executor_v8_runtime::timeout::{current_thread_cpu_clock, ThreadCpuCl
 use agentos_executor_wasm_abi::{StartWasmExecutionRequest, WasmExecutionEvent};
 use agentos_executor_wasm_host::image::load_module;
 use agentos_executor_wasm_host::{
-    active_cpu_limit_error, imports, max_host_reply_bytes, ExecutionDiagnostics, HostState,
-    QueuedWasmEvent, WasmHostClient,
+    active_cpu_limit_error, imports, max_host_reply_bytes, reserve_guest_memory,
+    ExecutionDiagnostics, HostState, QueuedWasmEvent, WasmHostClient,
 };
 use flume::Sender;
 use std::sync::atomic::Ordering;
@@ -127,7 +127,15 @@ fn run(
         guest_isolate.terminate_execution();
     }
     let _watchdog = Watchdog::start(runtime, control, &request)?;
-    let result = run_images(guest_isolate, bytes, digest, request, &host, &diagnostics);
+    let result = run_images(
+        guest_isolate,
+        bytes,
+        digest,
+        request,
+        &host,
+        runtime.resources(),
+        &diagnostics,
+    );
     if let Ok(mut slot) = control.isolate.lock() {
         slot.take();
     }
@@ -164,6 +172,7 @@ fn run_images(
     digest: Option<[u8; 32]>,
     request: StartWasmExecutionRequest,
     host: &WasmHostClient,
+    resources: &ResourceLedger,
     diagnostics: &ExecutionDiagnostics,
 ) -> Result<i32, HostServiceError> {
     // One process image may replace itself repeatedly; every image shares
@@ -199,6 +208,19 @@ fn run_images(
         if host.canceled() {
             return Err(terminated());
         }
+        // Admit the most linear memory this image can grow to against the VM
+        // and process WebAssembly memory ledgers before it is instantiated.
+        // The reservation lives for this iteration, so it is released when
+        // the image ends, however it ends, before the next image or the exit
+        // is reported.
+        let _memory = reserve_guest_memory(
+            resources,
+            image.max_memory_bytes,
+            serde_json::Map::from_iter([(
+                String::from("linearMemoryBytes"),
+                image.max_memory_bytes.into(),
+            )]),
+        )?;
         let common = HostState::new(
             host.clone(),
             &request,

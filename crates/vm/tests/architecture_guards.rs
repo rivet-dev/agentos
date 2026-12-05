@@ -125,7 +125,7 @@ fn dormant_wasmtime_stays_scoped_to_the_standalone_wasm_adapter() {
         .find("validate_profile_digest(bytes, digest)?;")
         .expect("V8 WASM profile validation");
     let limits = admit
-        .find("cap_memory_maximum(bytes, request)?;")
+        .find("cap_memory_maximum(bytes, limit_pages)?;")
         .expect("per-launch V8 WASM memory limit");
     let compile = admit
         .find("WasmModuleObject::compile(")

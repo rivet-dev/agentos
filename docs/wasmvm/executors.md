@@ -58,13 +58,41 @@ never mapped into the parent as an IPC shortcut.
 Both engines run the same cross-engine parity and safety suites. agentOS never
 shadow-runs a side-effecting command through both engines.
 
+## Guest memory admission
+
+Each guest memory is capped at `limits.resources.maxWasmMemoryBytes` (128 MiB
+when unset). V8 has no per-instance memory limiter, so it writes the cap into
+each memory's declared maximum before compiling, never above the 4 GiB a wasm32
+memory can hold; Wasmtime enforces it with its Store limiter.
+
+Before a guest image is instantiated, the executor reserves the most memory
+that image can allocate against the VM's and the process's WebAssembly memory
+ledgers, whose shared ceiling is `runtime.resources.maxWasmMemoryBytes`
+(8 GiB by default):
+
+- A V8 guest reserves its capped linear memory: the module's declared maximum
+  or the cap, whichever is smaller. Tables and exceptions live on the isolate
+  heap, which `limits.wasm.runnerHeapLimitMb` bounds separately.
+- A Wasmtime guest reserves twice the cap (linear memory plus the exception
+  heap that shares its limit), a fixed table allowance, and its async stack.
+  A `wasmtime-threads` group instead reserves enough for its maximum thread
+  count when it is spawned, and fails with
+  `ERR_AGENTOS_WASM_THREAD_GROUP_MEMORY_LIMIT`.
+
+The ledger warns with `WARN_AGENTOS_RESOURCE_NEAR_LIMIT` at 80%. An unthreaded
+guest that does not fit exits with status 1 and
+`ERR_AGENTOS_WASM_AGGREGATE_MEMORY_LIMIT` in either engine. Each image holds
+its reservation until it ends, whether it exits, traps, is killed, hits a
+limit, or is replaced by `exec` (the replacement then reserves its own), and
+releases it before the exit is reported.
+
 ## Metrics and warnings
 
 `getResourceSnapshot()` exposes these process/VM diagnostics:
 
 | Field | Meaning |
 | --- | --- |
-| `wasmReservedMemoryBytes` | Live ledger charge for WASM linear memory, tables, and Wasmtime async stacks. It must return to zero after execution teardown. |
+| `wasmReservedMemoryBytes` | Live ledger charge for guest memory: each V8 guest's capped linear memory, and each Wasmtime guest's linear memory, exception heap, tables, and async stack. It must return to zero after execution teardown. |
 | `wasmtimeEngineProfiles` | Process-wide exact Engine profiles retained for distinct stack/feature configurations. |
 | `wasmtimeModuleEntries` | Compiled modules currently retained across Engine-profile caches. |
 | `wasmtimeModuleCacheHits`, `wasmtimeModuleCacheMisses`, `wasmtimeModuleCacheEvictions` | Cumulative cache behavior. A rising miss or eviction rate predicts cold-start latency. |
@@ -80,7 +108,8 @@ bounded Engine-profile and module-cache limits and typed errors at the limit:
 
 - `WARN_AGENTOS_WASMTIME_ENGINE_PROFILES_NEAR_LIMIT` / `ERR_AGENTOS_WASMTIME_ENGINE_PROFILE_LIMIT`
 - `WARN_AGENTOS_WASMTIME_MODULE_CACHE_NEAR_LIMIT` / `ERR_AGENTOS_WASMTIME_MODULE_CACHE_LIMIT`
-- `WARN_AGENTOS_WASMTIME_LIMIT_WARNING` for aggregate Store reservations
+- `WARN_AGENTOS_RESOURCE_NEAR_LIMIT` / `ERR_AGENTOS_WASM_AGGREGATE_MEMORY_LIMIT`
+  for guest memory reservations in either engine
 - `WARN_AGENTOS_RESOURCE_NEAR_LIMIT` / `ERR_AGENTOS_WASM_THREAD_LIMIT` for
   per-VM and process-wide threaded-WASM admission
 
