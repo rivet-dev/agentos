@@ -27,6 +27,7 @@ mod guest;
 pub mod image;
 pub mod imports;
 pub mod memory;
+mod memory_limit;
 pub mod module_info;
 mod state;
 mod value;
@@ -39,6 +40,7 @@ pub use diagnostics::{ExecutionDiagnostics, PHASE_METRICS_PREFIX};
 pub use error::{Error, Result};
 pub use event::QueuedWasmEvent;
 pub use guest::{BoxFuture, ExecCpuSample, ThreadGroupHooks, WasmGuest, WorkerTransport};
+pub use memory_limit::{max_memory_bytes, reserve_guest_memory, DEFAULT_MAX_WASM_MEMORY_BYTES};
 pub use state::{
     nul_terminated_strings, store_guest_environment, HostState, PendingExecReplacement,
 };

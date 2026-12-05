@@ -1501,3 +1501,282 @@ fn known_unsupported_preview1_imports_fail_closed() {
         }
     }
 }
+
+/// A VM driven directly, recording each process's stderr and exit code.
+struct GuestMemoryVm {
+    sidecar: agentos_vm::VmManager<support::RecordingBridge>,
+    connection_id: String,
+    session_id: String,
+    vm_id: String,
+    entrypoint: std::path::PathBuf,
+    next_request: agentos_vm::wire::RequestId,
+    stderr: HashMap<String, String>,
+    exits: HashMap<String, i32>,
+}
+
+impl GuestMemoryVm {
+    /// Every guest reads one stdin chunk and returns. `limit_bytes` is the
+    /// VM's per-guest `limits.resources.maxWasmMemoryBytes`.
+    fn new(name: &str, limit_bytes: u64) -> Self {
+        let mut sidecar = new_sidecar(name);
+        let cwd = temp_dir(&format!("{name}-cwd"));
+        let entrypoint = cwd.join("read-stdin.wasm");
+        write_fixture(
+            &entrypoint,
+            wat::parse_str(
+                r#"(module
+                    (import "wasi_snapshot_preview1" "fd_read"
+                        (func $fd_read (param i32 i32 i32 i32) (result i32)))
+                    (memory (export "memory") 1)
+                    (func (export "_start")
+                        (i32.store (i32.const 0) (i32.const 16))
+                        (i32.store (i32.const 4) (i32.const 16))
+                        (drop (call $fd_read
+                            (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))))"#,
+            )
+            .expect("assemble stdin reader"),
+        );
+        let connection_id = authenticate_wire(&mut sidecar, "conn-guest-memory");
+        let session_id = open_session_wire(&mut sidecar, 2, &connection_id);
+        let (vm_id, _) = support::create_vm_wire_with_metadata(
+            &mut sidecar,
+            3,
+            &connection_id,
+            &session_id,
+            GuestRuntimeKind::WebAssembly,
+            &cwd,
+            HashMap::from([(
+                String::from("resource.max_wasm_memory_bytes"),
+                limit_bytes.to_string(),
+            )]),
+        );
+        Self {
+            sidecar,
+            connection_id,
+            session_id,
+            vm_id,
+            entrypoint,
+            next_request: 4,
+            stderr: HashMap::new(),
+            exits: HashMap::new(),
+        }
+    }
+
+    fn request(&mut self, payload: RequestPayload) -> ResponsePayload {
+        self.next_request += 1;
+        self.sidecar
+            .dispatch_wire_blocking(wire_request(
+                self.next_request,
+                wire_vm(&self.connection_id, &self.session_id, &self.vm_id),
+                payload,
+            ))
+            .expect("dispatch VM request")
+            .response
+            .payload
+    }
+
+    fn start(&mut self, process_id: &str, backend: StandaloneWasmBackend) {
+        let payload = RequestPayload::ExecuteRequest(ExecuteRequest {
+            retain_output: false,
+            process_id: process_id.to_owned(),
+            command: None,
+            runtime: Some(GuestRuntimeKind::WebAssembly),
+            entrypoint: Some(self.entrypoint.to_string_lossy().into_owned()),
+            args: Vec::new(),
+            env: HashMap::new(),
+            cwd: None,
+            wasm_permission_tier: Some(WasmPermissionTier::Full),
+            wasm_backend: Some(backend),
+        });
+        let response = self.request(payload);
+        assert!(
+            matches!(response, ResponsePayload::ProcessStartedResponse(_)),
+            "unexpected start response: {response:?}"
+        );
+    }
+
+    /// The VM's live WebAssembly memory reservation.
+    fn reserved(&mut self) -> u64 {
+        match self.request(RequestPayload::GetResourceSnapshotRequest) {
+            ResponsePayload::ResourceSnapshotResponse(snapshot) => {
+                snapshot.wasm_reserved_memory_bytes
+            }
+            other => panic!("unexpected resource snapshot response: {other:?}"),
+        }
+    }
+
+    /// Serve the VM until `done` holds, recording process output and exits.
+    fn drive(&mut self, mut done: impl FnMut(&mut Self) -> bool) {
+        let ownership = support::wire_session(&self.connection_id, &self.session_id);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !done(self) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out; exits={:?} stderr={:?}",
+                self.exits,
+                self.stderr
+            );
+            let event = self
+                .sidecar
+                .poll_event_wire_blocking(&ownership, Duration::from_millis(20))
+                .expect("poll VM event");
+            match event.map(|event| event.payload) {
+                Some(agentos_vm::wire::EventPayload::ProcessOutputEvent(output))
+                    if output.channel == agentos_vm::wire::StreamChannel::Stderr =>
+                {
+                    self.stderr
+                        .entry(output.process_id)
+                        .or_default()
+                        .push_str(&String::from_utf8_lossy(&output.chunk));
+                }
+                Some(agentos_vm::wire::EventPayload::ProcessExitedEvent(exited)) => {
+                    self.exits.insert(exited.process_id, exited.exit_code);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn wait_for_exit(&mut self, process_id: &str) -> i32 {
+        self.drive(|vm| vm.exits.contains_key(process_id));
+        self.exits[process_id]
+    }
+
+    /// Wait until the process is running with more memory reserved than
+    /// `before` (`true`) or has exited (`false`).
+    fn admitted(&mut self, process_id: &str, before: u64) -> bool {
+        let mut admitted = false;
+        self.drive(|vm| {
+            admitted = vm.reserved() > before;
+            admitted || vm.exits.contains_key(process_id)
+        });
+        admitted
+    }
+
+    fn wait_until_released(&mut self) {
+        self.drive(|vm| vm.reserved() == 0);
+    }
+
+    fn kill(&mut self, process_id: &str) {
+        let response = self.request(RequestPayload::KillProcessRequest(
+            agentos_vm::wire::KillProcessRequest {
+                process_id: process_id.to_owned(),
+                signal: String::from("SIGKILL"),
+            },
+        ));
+        assert!(
+            matches!(response, ResponsePayload::ProcessKilledResponse(_)),
+            "unexpected kill response: {response:?}"
+        );
+        self.wait_for_exit(process_id);
+    }
+}
+
+fn wasm_backends() -> Vec<StandaloneWasmBackend> {
+    vec![
+        StandaloneWasmBackend::V8,
+        #[cfg(feature = "wasm-wasmtime")]
+        StandaloneWasmBackend::Wasmtime,
+    ]
+}
+
+#[test]
+fn guest_memory_reservation_is_held_while_running_and_released_after_exit_and_kill() {
+    assert_node_available();
+    const LIMIT: u64 = 4 * 65_536;
+    for backend in wasm_backends() {
+        let mut vm = GuestMemoryVm::new(&format!("wasm-guest-memory-{backend:?}"), LIMIT);
+
+        vm.start("reader", backend);
+        assert!(vm.admitted("reader", 0), "{backend:?}: {:?}", vm.stderr);
+        let reserved = vm.reserved();
+        if backend == StandaloneWasmBackend::V8 {
+            // V8 reserves exactly the linear memory the guest can grow to.
+            assert_eq!(reserved, LIMIT);
+        } else {
+            // Wasmtime also reserves its exception heap, tables, and stack.
+            assert!(reserved > LIMIT, "{backend:?} reserved {reserved}");
+        }
+        let response = vm.request(RequestPayload::WriteStdinRequest(
+            agentos_vm::wire::WriteStdinRequest {
+                process_id: String::from("reader"),
+                chunk: b"x".to_vec(),
+            },
+        ));
+        assert!(
+            matches!(response, ResponsePayload::StdinWrittenResponse(_)),
+            "unexpected stdin response: {response:?}"
+        );
+        assert_eq!(
+            vm.wait_for_exit("reader"),
+            0,
+            "{backend:?}: {:?}",
+            vm.stderr
+        );
+        vm.wait_until_released();
+
+        vm.start("victim", backend);
+        assert!(vm.admitted("victim", 0), "{backend:?}: {:?}", vm.stderr);
+        vm.kill("victim");
+        vm.wait_until_released();
+    }
+}
+
+#[test]
+fn guest_memory_that_does_not_fit_fails_admission_with_the_same_error_in_both_engines() {
+    // This fills the process-wide ledger, which would fail guests of other
+    // tests running in the same process, so the body runs in its own process.
+    const ISOLATED: &str = "AGENTOS_TEST_GUEST_MEMORY_ADMISSION_PROCESS";
+    const NAME: &str =
+        "guest_memory_that_does_not_fit_fails_admission_with_the_same_error_in_both_engines";
+    if std::env::var_os(ISOLATED).is_none() {
+        let status =
+            std::process::Command::new(std::env::current_exe().expect("current test binary path"))
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env(ISOLATED, "1")
+                .status()
+                .expect("spawn isolated guest memory admission test");
+        assert!(status.success(), "isolated admission test failed: {status}");
+        return;
+    }
+    assert_node_available();
+    // The VM and process ledgers admit `runtime.resources.maxWasmMemoryBytes`
+    // (8 GiB by default) of guest memory in total.
+    const LIMIT: u64 = 4 * 1024 * 1024 * 1024;
+    for backend in wasm_backends() {
+        let mut vm = GuestMemoryVm::new(&format!("wasm-guest-memory-full-{backend:?}"), LIMIT);
+        let mut admitted = Vec::new();
+        let rejected = loop {
+            assert!(admitted.len() <= 2, "{backend:?} admitted past its ledger");
+            let process_id = format!("guest-{}", admitted.len());
+            // Admitted guests stay blocked on stdin, holding their share.
+            let before = vm.reserved();
+            vm.start(&process_id, backend);
+            if vm.admitted(&process_id, before) {
+                admitted.push(process_id);
+            } else {
+                break process_id;
+            }
+        };
+        assert_eq!(vm.exits[&rejected], 1, "{backend:?}: {:?}", vm.stderr);
+        let stderr = vm.stderr.get(&rejected).cloned().unwrap_or_default();
+        assert!(
+            stderr.starts_with(
+                "ERR_AGENTOS_WASM_AGGREGATE_MEMORY_LIMIT: ERR_AGENTOS_RESOURCE_LIMIT:"
+            ) && stderr.contains("raise runtime.resources.maxWasmMemoryBytes"),
+            "{backend:?}: {stderr}"
+        );
+        if backend == StandaloneWasmBackend::V8 {
+            // Two 4 GiB linear memories fill the 8 GiB ledger.
+            assert_eq!(admitted.len(), 2, "V8 admitted {admitted:?}");
+        } else {
+            // Wasmtime's envelope is twice the linear memory plus tables
+            // and stack, so not even one fits.
+            assert!(admitted.is_empty(), "Wasmtime admitted {admitted:?}");
+        }
+        for process_id in admitted {
+            vm.kill(&process_id);
+        }
+        vm.wait_until_released();
+    }
+}

@@ -162,8 +162,11 @@ session. Throughput counts only commands that succeeded.
   not compare engines.
 - Wasmtime drops commands above 50 at once with a mixed workload because it
   reserves each guest's maximum memory against
-  `runtime.resources.maxWasmMemoryBytes`. V8 guests do not take that
-  reservation (see Follow-up).
+  `runtime.resources.maxWasmMemoryBytes`. These runs predate the same
+  reservation for V8 guests (see Follow-up). A V8 guest reserves only its
+  capped linear memory, about half of what a Wasmtime guest reserves, so V8
+  admits about twice as many live guests before it drops commands the same
+  way.
 
 ### Every WASM operation in the latency matrix
 
@@ -221,11 +224,20 @@ exits. This affects every engine and every command, including JavaScript.
 
 ## Follow-up
 
-- V8 guests do not reserve linear memory against the process-wide
-  `runtime.resources.maxWasmMemoryBytes` limit, which Wasmtime guests do. Each
-  V8 guest is capped at the per-VM limit and admission is bounded by executor
-  slots, so the total is bounded, but not by the configured process limit.
-  The JavaScript runner had the same gap.
+- Done: V8 guests now reserve linear memory against
+  `runtime.resources.maxWasmMemoryBytes`, as Wasmtime guests do. Before each
+  image (the first and every exec replacement) is instantiated, the guest
+  reserves the most linear memory that image can grow to: its declared
+  maximum, capped at `limits.resources.maxWasmMemoryBytes` (128 MiB when the
+  request sets none, and never more than the 4 GiB a wasm32 memory can hold).
+  The reservation charges the VM's and the process's WebAssembly memory
+  ledgers, which warn with `WARN_AGENTOS_RESOURCE_NEAR_LIMIT` at 80%. A guest
+  that does not fit exits with status 1 and
+  `ERR_AGENTOS_WASM_AGGREGATE_MEMORY_LIMIT`, the same error Wasmtime reports.
+  The reservation is released when the image ends, whether it exits, traps,
+  execs, is killed, or hits a limit, before the exit is reported. V8 frees the
+  memory itself at its next garbage collection or when the guest's isolate is
+  disposed, just after the exit.
 - The fixed trailing-output wait in `SidecarKernelProxy` adds about 11 ms to
   every command. The newer client path waits for the ordered output end
   instead of polling.

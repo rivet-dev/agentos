@@ -29,10 +29,11 @@ const WASM_VALIDATED_PROFILE_DIGEST_CAPACITY: usize = 64;
 /// tunable through typed `limits.wasm.runnerHeapLimitMb`.
 ///
 /// Guest linear memory is not on this heap; it is bounded by the memory
-/// maximum the executor writes into the module from `request.limits`. The
-/// heap holds V8's own compilation and instantiation state, which grows with
-/// module size, so the ceiling stays generous. It is committed only as used,
-/// and the near-heap-limit guard terminates only the offending isolate.
+/// maximum the executor writes into the module from `request.limits` and
+/// reserved against `runtime.resources.maxWasmMemoryBytes`. The heap holds
+/// V8's own compilation and instantiation state, which grows with module
+/// size, so the ceiling stays generous. It is committed only as used, and the
+/// near-heap-limit guard terminates only the offending isolate.
 const DEFAULT_WASM_ISOLATE_HEAP_LIMIT_MB: u32 = 2048;
 
 // The locked WebAssembly feature profile is fixed for this process. Only exact
