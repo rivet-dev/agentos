@@ -47,7 +47,8 @@ test("a crate listed before an optional agentOS dependency fails the rehearsal",
 		execFileSync(
 			"cargo",
 			["package", "--offline", "--allow-dirty", "--no-verify", "-p", "agentos-vm", "-p", "agentos-client"],
-			{ cwd: root, stdio: "ignore", env: { ...process.env, CARGO_TARGET_DIR: targetDir } },
+			// Pipe stderr so a cargo failure reports its own message.
+			{ cwd: root, stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, CARGO_TARGET_DIR: targetDir } },
 		);
 
 		const problems = findCratePublishOrderProblems(root, order, "0.0.0-rehearsal.0", targetDir);
