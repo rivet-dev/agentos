@@ -61,6 +61,7 @@ jobs:
       - run: node --test scripts/ci-selection.test.mjs
       - run: node --test scripts/check-layout.test.mjs
       - run: node --test scripts/toolchain-sysroot-order.test.mjs
+      - run: node --test scripts/xfstests-helper-order.test.mjs
       - run: node scripts/check-layout.mjs
       - run: node scripts/check-rustfmt.mjs
       - run: node scripts/verify-check-types.mjs

@@ -84,7 +84,10 @@ else
 	$(error XFSTESTS_BUILD_NATIVE_COMMANDS must be 0 or 1)
 endif
 
-c-probes:
+# Both recipes build the one toolchain/c tree (wasi-sdk, wasi-libc checkout,
+# sysroot) and install into one command directory. Under `make -j` they would
+# clone and build it concurrently, so the probes always follow the commands.
+c-probes: native-commands
 	$(MAKE) -C "$(NATIVE_C)" sysroot
 	rm -f "$(NATIVE_C)/build/credentials_test" "$(NATIVE_C)/build/credentials_test.wasm" \
 		"$(NATIVE_C)/build/xattr_test" "$(NATIVE_C)/build/xattr_test.wasm" \
