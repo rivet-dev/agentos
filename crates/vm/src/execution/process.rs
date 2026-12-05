@@ -3126,7 +3126,7 @@ impl ActiveExecution {
             #[cfg(feature = "node-v8")]
             Self::Javascript(execution) => execution
                 .send_stream_event(event_type, payload)
-                .map_err(|error| VmError::Execution(error.to_string())),
+                .map_err(javascript_error),
             Self::Wasm(execution) => execution
                 .send_stream_event(event_type, payload)
                 .map_err(|error| VmError::Execution(error.to_string())),

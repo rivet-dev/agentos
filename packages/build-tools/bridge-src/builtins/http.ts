@@ -443,7 +443,9 @@ var ClientRequest = class {
 			process.nextTick(() => {
 				this._finalizeSocket(
 					socket,
-					this._agent?.keepAlive === true && !this.aborted,
+					this._agent?.keepAlive === true &&
+						!this.aborted &&
+						responseAllowsSocketReuse(res),
 				);
 			});
 		});
@@ -514,7 +516,9 @@ var ClientRequest = class {
 							process.nextTick(() => {
 								this._finalizeSocket(
 									socket,
-									this._agent?.keepAlive === true && !this.aborted,
+									this._agent?.keepAlive === true &&
+										!this.aborted &&
+										responseAllowsSocketReuse(res),
 								);
 							}),
 						);
@@ -610,7 +614,9 @@ var ClientRequest = class {
 			process.nextTick(() => {
 				this._finalizeSocket(
 					socket,
-					this._agent?.keepAlive === true && !this.aborted,
+					this._agent?.keepAlive === true &&
+						!this.aborted &&
+						responseAllowsSocketReuse(res),
 				);
 			});
 		});
@@ -2098,6 +2104,16 @@ function normalizeRequestHeaders(headers) {
 		appendNormalizedHeader(normalized, normalizedKey, String(value));
 	});
 	return normalized;
+}
+
+// Like Node's ClientRequest#shouldKeepAlive after parsing the response head:
+// a `Connection: close` response ends the connection, so its socket is
+// destroyed instead of returning to the Agent's free pool.
+function responseAllowsSocketReuse(res) {
+	return !joinHeaderValue(res?.headers?.connection || "")
+		.toLowerCase()
+		.split(",")
+		.some((token) => token.trim() === "close");
 }
 
 function hasUpgradeRequestHeaders(headers) {

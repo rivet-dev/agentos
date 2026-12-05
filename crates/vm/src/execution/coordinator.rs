@@ -421,6 +421,12 @@ pub(super) fn is_javascript_child_process_gone_error(error: &VmError) -> bool {
     guest_error_code(error) == Some("ECHILD")
 }
 
+/// A parent image whose executor already exited cannot receive child events;
+/// its own queued `Exited` event retires the subtree.
+pub(super) fn is_retired_parent_execution_error(error: &VmError) -> bool {
+    matches!(error, VmError::Errno { errno: "ESRCH", .. })
+}
+
 pub(super) fn missing_javascript_child_cleanup_result(
     next_child_process_id: usize,
     child_process_id: &str,
