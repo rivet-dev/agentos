@@ -793,6 +793,7 @@ agent.destroy();
         wire_permissions_allow_all(),
     );
 
+    let (release_connection, connection_released) = std::sync::mpsc::channel::<()>();
     let server = thread::spawn(move || {
         listener
             .set_nonblocking(true)
@@ -837,6 +838,13 @@ agent.destroy();
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecond")
             .expect("write second keep-alive response");
         stream.flush().expect("flush second keep-alive response");
+        // Keep this end open until the guest finishes: `Connection: close`
+        // alone must retire the pooled socket, however late the FIN arrives.
+        assert_eq!(
+            connection_released.recv_timeout(Duration::from_secs(30)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+            "guest probe did not finish while the server held the connection open"
+        );
     });
 
     execute_wire(
@@ -857,6 +865,7 @@ agent.destroy();
         &vm_id,
         "proc-builtin-http-agent-keepalive",
     );
+    drop(release_connection);
     dispose_vm_and_close_session_wire(&mut sidecar, &connection_id, &session_id, &vm_id);
 
     server.join().expect("join keep-alive server");
@@ -881,8 +890,9 @@ agent.destroy();
         guest["first"]["socketLocalPort"], guest["second"]["socketLocalPort"],
         "expected second request to reuse the first socket"
     );
-    // The second response explicitly closes the connection. Node removes that
-    // reused socket from both the active and free pools by the next timer turn.
+    // The second response explicitly closes the connection. Node destroys that
+    // reused socket instead of pooling it, even while the server keeps its end
+    // open, so both pools are empty by the next timer turn.
     assert_eq!(guest["freeSockets"], 0);
     assert_eq!(guest["totalSocketCount"], 0);
 }

@@ -417,6 +417,15 @@ pub(crate) async fn service_owned_child_bridge_event(
             })?;
         match result {
             Ok(()) => return Ok(()),
+            Err(error) if is_retired_parent_execution_error(&error) => {
+                tracing::debug!(
+                    vm_id = %target.vm_id,
+                    process_id = %target.root_process_id,
+                    event_type = target.event_type,
+                    "dropping child bridge event for a parent whose execution already exited"
+                );
+                return Ok(());
+            }
             Err(VmError::Execution(message))
                 if message.contains("ERR_AGENTOS_SESSION_COMMAND_LIMIT") =>
             {
@@ -5132,6 +5141,21 @@ where
                         _relay: relay,
                         _reservation: reservation,
                     });
+                    return Ok(true);
+                }
+                Err(error) if is_retired_parent_execution_error(&error) => {
+                    // The parent's own `Exited` event is still queued behind
+                    // this child's event, but its executor already tore down
+                    // the session that would receive it. That queued exit will
+                    // retire this whole subtree; as on Linux, a dead parent
+                    // receives nothing from its children in the meantime.
+                    tracing::debug!(
+                        vm_id,
+                        process_id,
+                        child_process_id,
+                        event_type = bridge_event_type,
+                        "dropping child bridge event for a parent whose execution already exited"
+                    );
                     return Ok(true);
                 }
                 Err(error) => return Err(error),

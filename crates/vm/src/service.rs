@@ -6843,6 +6843,10 @@ pub(crate) fn javascript_error(error: JavascriptExecutionError) -> VmError {
         JavascriptExecutionError::EventChannelClosed => VmError::ExecutionEventChannelClosed {
             backend: ExecutionBackendKind::Javascript,
         },
+        JavascriptExecutionError::SessionRetired => VmError::Errno {
+            errno: "ESRCH",
+            message: error.to_string(),
+        },
         other => VmError::Execution(other.to_string()),
     }
 }
