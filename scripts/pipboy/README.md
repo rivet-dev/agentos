@@ -1,8 +1,9 @@
 # Pipboy footprint provenance
 
 `pipboy pack --source-assets` builds workspace package tarballs with the current
-checkout's complete WASM command and default software artifacts. It does not
-pack candidate native sidecar binaries. For install-size comparisons, Pipboy
+checkout's default software artifacts. `@rivet-dev/agentos` ships those
+`.aospkg` files, not the loose WASM command binaries. It does not pack candidate
+native sidecar binaries. For install-size comparisons, Pipboy
 intentionally resolves the sidecar meta package and platform binaries from the
 registry's published `@latest`; the separate native check measures candidate
 binaries when they are built.
