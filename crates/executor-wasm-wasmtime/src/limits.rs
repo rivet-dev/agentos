@@ -4,7 +4,8 @@ use crate::backend::HostServiceError;
 use agentos_executor_wasm_abi::WasmExecutionLimits;
 use wasmtime::{StoreLimits, StoreLimitsBuilder};
 
-pub const DEFAULT_MAX_WASM_MEMORY_BYTES: usize = 128 * 1024 * 1024;
+pub use agentos_executor_wasm_host::max_memory_bytes;
+
 pub const DEFAULT_MAX_TABLE_ELEMENTS: usize = 1_000_000;
 pub const DEFAULT_TABLE_ACCOUNTING_BYTES: usize =
     DEFAULT_MAX_TABLE_ELEMENTS * std::mem::size_of::<usize>();
@@ -13,29 +14,14 @@ pub const DEFAULT_MAX_TABLES: usize = 1;
 pub const DEFAULT_MAX_MEMORIES: usize = 1;
 
 pub fn store_limits(limits: &WasmExecutionLimits) -> Result<StoreLimits, HostServiceError> {
-    let memory_bytes = limits
-        .max_memory_bytes
-        .map(usize::try_from)
-        .transpose()
-        .map_err(|_| limit_overflow("limits.resources.maxWasmMemoryBytes"))?
-        .unwrap_or(DEFAULT_MAX_WASM_MEMORY_BYTES);
     Ok(StoreLimitsBuilder::new()
-        .memory_size(memory_bytes)
+        .memory_size(max_memory_bytes(limits)?)
         .table_elements(DEFAULT_MAX_TABLE_ELEMENTS)
         .instances(DEFAULT_MAX_INSTANCES)
         .tables(DEFAULT_MAX_TABLES)
         .memories(DEFAULT_MAX_MEMORIES)
         .trap_on_grow_failure(true)
         .build())
-}
-
-pub fn max_memory_bytes(limits: &WasmExecutionLimits) -> Result<usize, HostServiceError> {
-    limits
-        .max_memory_bytes
-        .map(usize::try_from)
-        .transpose()
-        .map_err(|_| limit_overflow("limits.resources.maxWasmMemoryBytes"))
-        .map(|value| value.unwrap_or(DEFAULT_MAX_WASM_MEMORY_BYTES))
 }
 
 pub fn aggregate_store_memory_bytes(
