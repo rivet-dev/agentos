@@ -246,6 +246,12 @@ pub struct ReservedUnnamedInode {
 }
 
 impl ReservedUnnamedInode {
+    /// Identity of an inode number a mounted backend reserved on device `dev`.
+    /// The backend that issued it must validate it again when linking.
+    pub fn new(dev: u64, ino: u64) -> Self {
+        Self { dev, ino }
+    }
+
     pub fn dev(&self) -> u64 {
         self.dev
     }

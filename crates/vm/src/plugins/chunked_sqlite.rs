@@ -715,6 +715,24 @@ impl MetadataStore for SqliteMetadataStore {
         self.persist(inner).await
     }
 
+    async fn reserve_ino(&self) -> VfsResult<u64> {
+        let _guard = self.mutation.lock().await;
+        self.inner().await?.reserve_ino().await
+    }
+
+    async fn create_reserved(
+        &self,
+        parent: u64,
+        name: &str,
+        meta: InodeMeta,
+    ) -> VfsResult<InodeMeta> {
+        let _guard = self.mutation.lock().await;
+        let inner = self.inner().await?;
+        let result = inner.create_reserved(parent, name, meta).await?;
+        self.persist(inner).await?;
+        Ok(result)
+    }
+
     async fn remove(&self, parent: u64, name: &str) -> VfsResult<Vec<BlockKey>> {
         let _guard = self.mutation.lock().await;
         let inner = self.inner().await?;

@@ -988,3 +988,186 @@ fn mutation_generation_tracks_successful_changes_only() {
         .unwrap();
     assert_ne!(table.mutation_generation(), after_rename);
 }
+
+fn memory_engine_mount(options: MountOptions) -> MountTable {
+    let engine = ChunkedFs::with_options(
+        InMemoryMetadataStore::new_with_root(0, 0, 0o1777),
+        MemoryBlockStore::new(),
+        ChunkedFsOptions {
+            inline_threshold: 4 * 1024,
+            chunk_size: 8 * 1024,
+            ..ChunkedFsOptions::default()
+        },
+    );
+    let mounted = MountedEngineFileSystem::with_runtime_context(engine, test_runtime_context());
+    let mut table = MountTable::new(MemoryFileSystem::new());
+    table.mkdir("/mnt", true).unwrap();
+    table
+        .mount_boxed("/mnt/test", Box::new(mounted), options)
+        .expect("mount memory engine");
+    table
+}
+
+/// Stat image the kernel hands back when linking: the reservation plus the
+/// caller's credentials, mode, and current size.
+fn unnamed_image(mut stat: VirtualStat, size: usize) -> VirtualStat {
+    stat.mode = agentos_vfs_core::posix::S_IFREG | 0o640;
+    stat.uid = 1000;
+    stat.gid = 2000;
+    stat.size = size as u64;
+    stat
+}
+
+#[test]
+fn memory_engine_mount_links_unnamed_files_under_their_reserved_identity() {
+    let mut table = memory_engine_mount(MountOptions::new("memory"));
+    let mount_dev = table.stat("/mnt/test").unwrap().dev;
+    table.mkdir("/mnt/test/dir", false).unwrap();
+
+    for (name, size) in [("inline", 4096_usize), ("chunked", 3 * 8 * 1024 + 17)] {
+        let entries_before = table.read_dir("/mnt/test/dir").unwrap();
+        let (identity, stat) = table.reserve_unnamed_inode("/mnt/test/dir").unwrap();
+        assert_eq!(identity.dev(), mount_dev);
+        assert_eq!(
+            (stat.dev, stat.ino, stat.nlink),
+            (mount_dev, identity.ino(), 0)
+        );
+        assert_eq!(
+            table.read_dir("/mnt/test/dir").unwrap(),
+            entries_before,
+            "reserving an unnamed inode must not create a directory entry"
+        );
+
+        let content: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+        let image = unnamed_image(stat, size);
+        let mut data = content.clone();
+        let mut xattrs =
+            std::collections::BTreeMap::from([(String::from("user.origin"), b"tmpfile".to_vec())]);
+        let destination = format!("/mnt/test/dir/{name}");
+        table
+            .link_unnamed_inode(&identity, &image, &destination, &mut data, &mut xattrs)
+            .unwrap();
+
+        let linked = table.stat(&destination).unwrap();
+        assert_eq!((linked.dev, linked.ino), (mount_dev, identity.ino()));
+        assert_eq!(linked.nlink, 1);
+        assert_eq!(linked.size, size as u64);
+        assert_eq!(linked.mode, agentos_vfs_core::posix::S_IFREG | 0o640);
+        assert_eq!((linked.uid, linked.gid), (1000, 2000));
+        assert_eq!(linked.mtime_ms, image.mtime_ms);
+        assert_eq!(table.read_file(&destination).unwrap(), content);
+        assert_eq!(
+            table.get_xattr(&destination, "user.origin", true).unwrap(),
+            b"tmpfile"
+        );
+
+        // A published reservation cannot be linked a second time.
+        let mut again = content.clone();
+        let error = table
+            .link_unnamed_inode(
+                &identity,
+                &image,
+                &format!("/mnt/test/dir/{name}-again"),
+                &mut again,
+                &mut std::collections::BTreeMap::new(),
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), "ESTALE");
+        assert_eq!(again, content);
+    }
+}
+
+#[test]
+fn memory_engine_mount_unnamed_link_failures_keep_the_file_image() {
+    let mut table = memory_engine_mount(MountOptions::new("memory"));
+    table
+        .write_file("/mnt/test/occupied", b"old".to_vec())
+        .unwrap();
+    table
+        .write_file("/mnt/test/regular", b"file".to_vec())
+        .unwrap();
+
+    assert_eq!(
+        table
+            .reserve_unnamed_inode("/mnt/test/regular")
+            .unwrap_err()
+            .code(),
+        "ENOTDIR"
+    );
+    assert_eq!(
+        table
+            .reserve_unnamed_inode("/mnt/test/missing")
+            .unwrap_err()
+            .code(),
+        "ENOENT"
+    );
+
+    let (identity, stat) = table.reserve_unnamed_inode("/mnt/test").unwrap();
+    let image = unnamed_image(stat, 3);
+    let mut data = b"new".to_vec();
+    let mut xattrs = std::collections::BTreeMap::new();
+
+    let error = table
+        .link_unnamed_inode(
+            &identity,
+            &image,
+            "/mnt/test/occupied",
+            &mut data,
+            &mut xattrs,
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), "EEXIST");
+    assert_eq!(data, b"new");
+    assert_eq!(table.read_file("/mnt/test/occupied").unwrap(), b"old");
+
+    // The root filesystem is a different mount.
+    let error = table
+        .link_unnamed_inode(&identity, &image, "/elsewhere", &mut data, &mut xattrs)
+        .unwrap_err();
+    assert_eq!(error.code(), "EXDEV");
+    assert_eq!(data, b"new");
+    assert!(!table.exists("/elsewhere"));
+
+    table
+        .link_unnamed_inode(&identity, &image, "/mnt/test/fresh", &mut data, &mut xattrs)
+        .unwrap();
+    assert_eq!(table.read_file("/mnt/test/fresh").unwrap(), b"new");
+}
+
+#[test]
+fn memory_engine_mount_unnamed_files_respect_mount_policy() {
+    let mut read_only = memory_engine_mount(MountOptions::new("memory").read_only(true));
+    assert_eq!(
+        read_only
+            .reserve_unnamed_inode("/mnt/test")
+            .unwrap_err()
+            .code(),
+        "EROFS"
+    );
+
+    let mut limited = memory_engine_mount(MountOptions::new("memory").max_bytes(Some(64 * 1024)));
+    let (identity, stat) = limited.reserve_unnamed_inode("/mnt/test").unwrap();
+    let mut data = vec![7; 128 * 1024];
+    let image = unnamed_image(stat, data.len());
+    let error = limited
+        .link_unnamed_inode(
+            &identity,
+            &image,
+            "/mnt/test/too-large",
+            &mut data,
+            &mut std::collections::BTreeMap::new(),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), "ENOSPC");
+    assert_eq!(data.len(), 128 * 1024);
+    assert!(!limited.exists("/mnt/test/too-large"));
+
+    let mut inode_limited = memory_engine_mount(MountOptions::new("memory").max_inodes(Some(1)));
+    assert_eq!(
+        inode_limited
+            .reserve_unnamed_inode("/mnt/test")
+            .unwrap_err()
+            .code(),
+        "ENOSPC"
+    );
+}

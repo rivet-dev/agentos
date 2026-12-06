@@ -488,6 +488,20 @@ pub(crate) fn inode_rdev(xattrs: &BTreeMap<String, Vec<u8>>) -> u64 {
         .unwrap_or(0)
 }
 
+/// Contents and metadata of an unnamed (`O_TMPFILE`) file at the moment it is
+/// linked into a filesystem. `mode` holds permission bits only.
+#[derive(Debug, Clone, Copy)]
+pub struct UnnamedFileImage<'a> {
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub atime: Timespec,
+    pub mtime: Timespec,
+    pub birthtime: Timespec,
+    pub data: &'a [u8],
+    pub xattrs: &'a BTreeMap<String, Vec<u8>>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InodePatch {
     pub mode: Option<u32>,

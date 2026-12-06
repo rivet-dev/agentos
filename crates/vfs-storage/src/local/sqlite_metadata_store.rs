@@ -217,6 +217,78 @@ impl SqliteMetadataStore {
         persist_dump(&mut connection, &dump)
     }
 
+    /// Persist a namespace change (link, remove, rename) by rewriting only the
+    /// rows it can affect: the named dentries, the touched inodes (deleted with
+    /// their chunks once the in-memory store dropped them), and the reference
+    /// counts of their blocks. A full rewrite would make every unlink cost
+    /// O(filesystem size).
+    fn persist_namespace_change(
+        &self,
+        removed_dentries: &[(u64, &str)],
+        added_dentries: &[(u64, &str)],
+        inodes: &BTreeSet<u64>,
+        block_keys: &BTreeSet<BlockKey>,
+    ) -> VfsResult<()> {
+        self.flush_pending_writes()?;
+        let mut connection = self.connection.lock().expect("sqlite mutex poisoned");
+        let tx = connection
+            .transaction()
+            .map_err(|err| VfsError::eio(format!("begin SQLite namespace transaction: {err}")))?;
+        for (parent, name) in removed_dentries {
+            tx.execute(
+                "DELETE FROM agentos_fs_dentries WHERE parent_ino = ? AND name = ?",
+                params![parent, name],
+            )
+            .map_err(|err| VfsError::eio(format!("delete SQLite dentry {name}: {err}")))?;
+        }
+        for ino in inodes {
+            match self.inner.inode_meta(*ino) {
+                Ok(meta) => upsert_inode(&tx, &meta)?,
+                Err(error) if error.code() == "ENOENT" => {
+                    tx.execute("DELETE FROM agentos_fs_chunks WHERE ino = ?", params![ino])
+                        .map_err(|err| {
+                            VfsError::eio(format!("delete SQLite chunks of inode {ino}: {err}"))
+                        })?;
+                    tx.execute("DELETE FROM agentos_fs_inodes WHERE ino = ?", params![ino])
+                        .map_err(|err| {
+                            VfsError::eio(format!("delete SQLite inode {ino}: {err}"))
+                        })?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        for (parent, name) in added_dentries {
+            let child = self.inner.child_ino(*parent, name).ok_or_else(|| {
+                VfsError::eio(format!("persisted dentry {name} is missing in memory"))
+            })?;
+            let kind = self.inner.inode_meta(child)?.kind;
+            tx.execute(
+                "INSERT INTO agentos_fs_dentries (parent_ino, name, child_ino, kind) VALUES (?, ?, ?, ?)
+                 ON CONFLICT(parent_ino, name) DO UPDATE SET child_ino=excluded.child_ino, kind=excluded.kind",
+                params![parent, name, child, kind_id(kind)],
+            )
+            .map_err(|err| VfsError::eio(format!("persist SQLite dentry {name}: {err}")))?;
+        }
+        for key in block_keys {
+            let refcount = self.inner.refcount(key);
+            if refcount == 0 {
+                tx.execute(
+                    "DELETE FROM agentos_fs_block_refs WHERE block_key = ?",
+                    params![key.0],
+                )
+            } else {
+                tx.execute(
+                    "INSERT INTO agentos_fs_block_refs (block_key, refcount) VALUES (?, ?)
+                     ON CONFLICT(block_key) DO UPDATE SET refcount=excluded.refcount",
+                    params![key.0, refcount],
+                )
+            }
+            .map_err(|err| VfsError::eio(format!("persist SQLite block ref {}: {err}", key.0)))?;
+        }
+        tx.commit()
+            .map_err(|err| VfsError::eio(format!("commit SQLite namespace transaction: {err}")))
+    }
+
     fn persist_create(&self, parent: u64, name: &str, meta: &InodeMeta) -> VfsResult<()> {
         self.flush_pending_writes()?;
         let parent_meta = self.inner.inode_meta(parent)?;
@@ -908,19 +980,43 @@ impl MetadataStore for SqliteMetadataStore {
     }
 
     async fn link(&self, parent: u64, name: &str, target: u64) -> VfsResult<()> {
-        let result = self.inner.link(parent, name, target).await;
-        if result.is_ok() {
-            self.persist()?;
-        }
-        result
+        self.inner.link(parent, name, target).await?;
+        self.persist_namespace_change(
+            &[],
+            &[(parent, name)],
+            &BTreeSet::from([parent, target]),
+            &BTreeSet::new(),
+        )
+    }
+
+    async fn reserve_ino(&self) -> VfsResult<u64> {
+        // Reservations are process-local: an unnamed file never outlives the
+        // VM that opened it, and reopening derives `next_ino` from durable rows.
+        self.inner.reserve_ino().await
+    }
+
+    async fn create_reserved(
+        &self,
+        parent: u64,
+        name: &str,
+        meta: InodeMeta,
+    ) -> VfsResult<InodeMeta> {
+        let meta = self.inner.create_reserved(parent, name, meta).await?;
+        self.persist_create(parent, name, &meta)?;
+        Ok(meta)
     }
 
     async fn remove(&self, parent: u64, name: &str) -> VfsResult<Vec<BlockKey>> {
-        let result = self.inner.remove(parent, name).await;
-        if result.is_ok() {
-            self.persist()?;
-        }
-        result
+        let child = self.inner.child_ino(parent, name);
+        let block_keys = child
+            .map(|ino| self.inner.chunk_keys(ino))
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let freed = self.inner.remove(parent, name).await?;
+        let inodes = std::iter::once(parent).chain(child).collect();
+        self.persist_namespace_change(&[(parent, name)], &[], &inodes, &block_keys)?;
+        Ok(freed)
     }
 
     async fn rename(
@@ -930,11 +1026,26 @@ impl MetadataStore for SqliteMetadataStore {
         dst_parent: u64,
         dst: &str,
     ) -> VfsResult<Vec<BlockKey>> {
-        let result = self.inner.rename(src_parent, src, dst_parent, dst).await;
-        if result.is_ok() {
-            self.persist()?;
-        }
-        result
+        let source = self.inner.child_ino(src_parent, src);
+        let replaced = self.inner.child_ino(dst_parent, dst);
+        let block_keys = replaced
+            .map(|ino| self.inner.chunk_keys(ino))
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let freed = self.inner.rename(src_parent, src, dst_parent, dst).await?;
+        let inodes = [src_parent, dst_parent]
+            .into_iter()
+            .chain(source)
+            .chain(replaced)
+            .collect();
+        self.persist_namespace_change(
+            &[(src_parent, src), (dst_parent, dst)],
+            &[(dst_parent, dst)],
+            &inodes,
+            &block_keys,
+        )?;
+        Ok(freed)
     }
 
     async fn set_attr(&self, ino: u64, patch: InodePatch) -> VfsResult<Vec<BlockKey>> {

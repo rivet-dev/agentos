@@ -118,6 +118,28 @@ impl InMemoryMetadataStore {
             .inode(ino)
     }
 
+    /// Inode named `name` in directory `parent`, if any.
+    pub fn child_ino(&self, parent: u64, name: &str) -> Option<u64> {
+        self.state
+            .lock()
+            .expect("metadata mutex poisoned")
+            .dentries
+            .get(&(parent, name.to_string()))
+            .copied()
+    }
+
+    /// Block keys referenced by the chunks of `ino`.
+    pub fn chunk_keys(&self, ino: u64) -> Vec<BlockKey> {
+        self.state
+            .lock()
+            .expect("metadata mutex poisoned")
+            .chunks
+            .range((ino, 0)..)
+            .take_while(|((chunk_ino, _), _)| *chunk_ino == ino)
+            .map(|(_, chunk)| chunk.key.clone())
+            .collect()
+    }
+
     pub fn from_dump(dump: MetadataDump) -> Self {
         Self {
             state: Arc::new(Mutex::new(State {
@@ -430,6 +452,50 @@ impl MetadataStore for InMemoryMetadataStore {
         State::now_touch(&mut parent_meta);
         state.inodes.insert(parent, parent_meta);
         Ok(())
+    }
+
+    async fn reserve_ino(&self) -> VfsResult<u64> {
+        let mut state = self.state.lock().expect("metadata mutex poisoned");
+        let ino = state.next_ino;
+        state.next_ino = ino
+            .checked_add(1)
+            .ok_or_else(|| VfsError::new("ENOSPC", "inode identifier space exhausted"))?;
+        Ok(ino)
+    }
+
+    async fn create_reserved(
+        &self,
+        parent: u64,
+        name: &str,
+        mut meta: InodeMeta,
+    ) -> VfsResult<InodeMeta> {
+        let mut state = self.state.lock().expect("metadata mutex poisoned");
+        if meta.ino <= Self::ROOT_INO
+            || meta.ino >= state.next_ino
+            || state.inodes.contains_key(&meta.ino)
+        {
+            return Err(VfsError::new(
+                "ESTALE",
+                format!("inode {} is not an unpublished reservation", meta.ino),
+            ));
+        }
+        if meta.kind != InodeType::File || meta.symlink_target.is_some() {
+            return Err(VfsError::einval("unnamed inodes must be regular files"));
+        }
+        let mut parent_meta = state.inode(parent)?;
+        if parent_meta.kind != InodeType::Directory {
+            return Err(VfsError::enotdir(format!("inode {parent}")));
+        }
+        if state.dentries.contains_key(&(parent, name.to_string())) {
+            return Err(VfsError::eexist(name));
+        }
+        meta.nlink = 1;
+        meta.ctime = Timespec::now();
+        state.inodes.insert(meta.ino, meta.clone());
+        state.dentries.insert((parent, name.to_string()), meta.ino);
+        State::now_touch(&mut parent_meta);
+        state.inodes.insert(parent, parent_meta);
+        Ok(meta)
     }
 
     async fn remove(&self, parent: u64, name: &str) -> VfsResult<Vec<BlockKey>> {

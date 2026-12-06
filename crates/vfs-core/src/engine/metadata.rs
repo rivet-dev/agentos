@@ -1,4 +1,4 @@
-use crate::engine::error::VfsResult;
+use crate::engine::error::{VfsError, VfsResult};
 use crate::engine::types::{
     BlockKey, ChunkEdit, ChunkRange, ChunkRef, CreateInodeAttrs, DentryStat, InodeMeta, InodePatch,
     SnapshotId,
@@ -19,6 +19,29 @@ pub trait MetadataStore: Send + Sync {
         attrs: CreateInodeAttrs,
     ) -> VfsResult<InodeMeta>;
     async fn link(&self, parent: u64, name: &str, target: u64) -> VfsResult<()>;
+    /// Reserve an inode number for an unnamed (`O_TMPFILE`) file without
+    /// creating an inode or a directory entry. Stores that cannot reserve
+    /// identities report `EOPNOTSUPP`, which `open(O_TMPFILE)` surfaces as-is.
+    async fn reserve_ino(&self) -> VfsResult<u64> {
+        Err(VfsError::eopnotsupp(
+            "this metadata store does not support unnamed files",
+        ))
+    }
+    /// Create the regular-file inode `meta` under a number returned by
+    /// [`MetadataStore::reserve_ino`] and name it `parent/name`. The inode
+    /// starts with one link. Fails with `EEXIST` if the name is taken and
+    /// `ESTALE` if `meta.ino` was not reserved by this store or already exists.
+    async fn create_reserved(
+        &self,
+        parent: u64,
+        name: &str,
+        meta: InodeMeta,
+    ) -> VfsResult<InodeMeta> {
+        let _ = (parent, name, meta);
+        Err(VfsError::eopnotsupp(
+            "this metadata store does not support unnamed files",
+        ))
+    }
     async fn remove(&self, parent: u64, name: &str) -> VfsResult<Vec<BlockKey>>;
     async fn rename(
         &self,

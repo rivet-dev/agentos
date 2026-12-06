@@ -7,7 +7,8 @@ use crate::engine::types::{
     unwritten_after_truncate, unwritten_after_write, unwritten_after_zero, unwritten_byte_ranges,
     unwritten_sector_ranges, validate_xattr_name, BlockKey, ChunkEdit, ChunkRange,
     CreateInodeAttrs, Dentry, FileExtent, InodeMeta, InodePatch, InodeType, SnapshotId, Storage,
-    Timespec, VirtualStat, DEFAULT_CHUNK_SIZE, DEFAULT_INLINE_THRESHOLD, INTERNAL_XATTR_PREFIX,
+    Timespec, UnnamedFileImage, VirtualStat, DEFAULT_CHUNK_SIZE, DEFAULT_INLINE_THRESHOLD,
+    INTERNAL_XATTR_PREFIX,
 };
 use crate::engine::vfs::{Snapshottable, VirtualFileSystem};
 use async_trait::async_trait;
@@ -654,6 +655,116 @@ impl<M: MetadataStore, B: BlockStore> VirtualFileSystem for ChunkedFs<M, B> {
         let target = self.metadata.resolve(old_path).await?;
         let (parent, name) = self.metadata.resolve_parent(new_path).await?;
         self.metadata.link(parent.ino, &name, target.ino).await
+    }
+
+    async fn reserve_unnamed_inode(&self, directory: &str) -> VfsResult<u64> {
+        let meta = self.metadata.resolve(directory).await?;
+        if meta.kind != InodeType::Directory {
+            return Err(VfsError::enotdir(directory));
+        }
+        self.metadata.reserve_ino().await
+    }
+
+    async fn link_unnamed_inode(
+        &self,
+        ino: u64,
+        destination: &str,
+        image: UnnamedFileImage<'_>,
+    ) -> VfsResult<()> {
+        let (parent, name) = self.metadata.resolve_parent(destination).await?;
+        let data = image.data;
+        let inline = data.len() <= self.options.inline_threshold;
+        let chunk_size = self.initial_chunk_size(data.len());
+        // Store content-addressed blocks before the inode becomes visible, so a
+        // failure here leaves the namespace untouched.
+        let mut edits = Vec::new();
+        if !inline {
+            for (index, chunk) in data.chunks(chunk_size as usize).enumerate() {
+                let key = BlockKey::from_content(chunk);
+                if !self.blocks.exists(&key).await? {
+                    self.blocks.put(&key, chunk).await?;
+                }
+                edits.push(ChunkEdit {
+                    index: index as u64,
+                    key,
+                    len: chunk.len() as u32,
+                });
+            }
+        }
+        let mut xattrs = image.xattrs.clone();
+        encode_unwritten_extents(&mut xattrs, &[]);
+        let now = Timespec::now();
+        let meta = InodeMeta {
+            ino,
+            kind: InodeType::File,
+            mode: image.mode & 0o7777,
+            uid: image.uid,
+            gid: image.gid,
+            size: if inline { data.len() as u64 } else { 0 },
+            nlink: 1,
+            atime: image.atime,
+            mtime: image.mtime,
+            ctime: now,
+            birthtime: image.birthtime,
+            storage: if inline {
+                Storage::Inline(data.to_vec())
+            } else {
+                Storage::Chunked { chunk_size }
+            },
+            symlink_target: None,
+            allocated_extents: if inline {
+                dense_allocation(data.len() as u64)
+            } else {
+                Vec::new()
+            },
+            xattrs,
+        };
+        self.metadata
+            .create_reserved(parent.ino, &name, meta)
+            .await?;
+        if inline {
+            return Ok(());
+        }
+        let published = async {
+            let freed = self
+                .metadata
+                .commit_write(
+                    ino,
+                    edits,
+                    data.len() as u64,
+                    dense_allocation(data.len() as u64),
+                )
+                .await?;
+            self.blocks.delete_many(&freed).await?;
+            // Committing data stamps mtime; linkat must not change it.
+            self.metadata
+                .set_attr(
+                    ino,
+                    InodePatch {
+                        atime: Some(image.atime),
+                        mtime: Some(image.mtime),
+                        ..InodePatch::default()
+                    },
+                )
+                .await
+                .map(|_| ())
+        }
+        .await;
+        if let Err(error) = published {
+            // Withdraw the half-published name so the caller can retry.
+            return match self.metadata.remove(parent.ino, &name).await {
+                Ok(freed) => match self.blocks.delete_many(&freed).await {
+                    Ok(()) => Err(error),
+                    Err(cleanup) => Err(VfsError::eio(format!(
+                        "{error}; releasing blocks of the withdrawn unnamed file failed: {cleanup}"
+                    ))),
+                },
+                Err(rollback) => Err(VfsError::eio(format!(
+                    "{error}; withdrawing the partially linked unnamed file failed: {rollback}"
+                ))),
+            };
+        }
+        Ok(())
     }
 
     async fn chmod(&self, path: &str, mode: u32) -> VfsResult<()> {

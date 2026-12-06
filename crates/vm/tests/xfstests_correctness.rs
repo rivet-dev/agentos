@@ -1784,8 +1784,7 @@ fn xfstests_wasi_xfs_io_links_open_and_unnamed_files() {
     );
     assert_eq!(exit_code, 0, "stdout: {stdout}\nstderr: {stderr}");
 
-    // Unnamed inodes belong to the default root filesystem. Custom writable
-    // mounts intentionally reject O_TMPFILE instead of exposing a backing file.
+    // Unnamed inodes work on the root filesystem and on writable mounts.
     guest_filesystem_call(
         &mut sidecar,
         9,
@@ -1849,20 +1848,56 @@ fn xfstests_wasi_xfs_io_links_open_and_unnamed_files() {
         "stdout: {stdout}\nstderr: {stderr}"
     );
 
+    // generic/004 runs on a mounted test filesystem rather than the root.
     let (stdout, stderr, exit_code) = execute_command(
         &mut sidecar,
         10,
         &connection_id,
         &session_id,
         &vm_id,
-        "xfstests-tmpfile-custom-mount",
+        "xfstests-tmpfile-mount",
         "xfs_io",
-        &["-T", "/mnt/test", "-c", "close"],
+        &[
+            "-T",
+            "-c",
+            "pwrite 0 12288",
+            "-c",
+            "flink /mnt/test/unnamed-mount-link",
+            "/mnt/test",
+        ],
     );
-    assert_ne!(exit_code, 0, "custom mount unexpectedly accepted O_TMPFILE");
+    assert_eq!(exit_code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.contains("wrote 12288/12288 bytes at offset 0"));
+
+    let (stdout, stderr, exit_code) = execute_command(
+        &mut sidecar,
+        11,
+        &connection_id,
+        &session_id,
+        &vm_id,
+        "xfstests-tmpfile-mount-readback",
+        "sh",
+        &[
+            "-c",
+            "test $(wc -c < /mnt/test/unnamed-mount-link) -eq 12288 && test $(stat -c %h /mnt/test/unnamed-mount-link) -eq 1",
+        ],
+    );
+    assert_eq!(exit_code, 0, "stdout: {stdout}\nstderr: {stderr}");
+
+    // An unnamed file cannot be linked onto a different mount.
+    let (stdout, stderr, exit_code) = execute_command(
+        &mut sidecar,
+        12,
+        &connection_id,
+        &session_id,
+        &vm_id,
+        "xfstests-tmpfile-cross-mount",
+        "xfs_io",
+        &["-T", "-c", "flink /unnamed-probe/cross-mount", "/mnt/test"],
+    );
     assert!(
-        stderr.to_ascii_lowercase().contains("not supported"),
-        "stdout: {stdout}\nstderr: {stderr}"
+        exit_code != 0 && stderr.contains("Cross-device link"),
+        "exit: {exit_code}\nstdout: {stdout}\nstderr: {stderr}"
     );
 
     dispose_vm_and_close_session_wire(&mut sidecar, &connection_id, &session_id, &vm_id);

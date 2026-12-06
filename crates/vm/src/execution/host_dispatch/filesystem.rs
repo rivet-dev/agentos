@@ -1984,16 +1984,19 @@ impl SidecarHostCapability<FilesystemOperation> for FilesystemCapability {
                 new_dir_fd,
                 new_path,
             } => {
-                let mut old_path = resolve_path(kernel, process, old_dir_fd, old_path.as_str())?;
+                let old_path = resolve_path(kernel, process, old_dir_fd, old_path.as_str())?;
                 let new_path = resolve_path(kernel, process, new_dir_fd, new_path.as_str())?;
                 if follow_old {
-                    old_path = kernel
-                        .realpath_for_process(EXECUTION_DRIVER_NAME, pid, &old_path)
-                        .map_err(kernel_host_error)?;
+                    kernel.link_following_for_process(
+                        EXECUTION_DRIVER_NAME,
+                        pid,
+                        &old_path,
+                        &new_path,
+                    )
+                } else {
+                    kernel.link_for_process(EXECUTION_DRIVER_NAME, pid, &old_path, &new_path)
                 }
-                kernel
-                    .link_for_process(EXECUTION_DRIVER_NAME, pid, &old_path, &new_path)
-                    .map_err(kernel_host_error)?;
+                .map_err(kernel_host_error)?;
                 Value::Null
             }
             FilesystemOperation::LinkDescriptorAt { fd, dir_fd, path } => {

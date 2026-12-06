@@ -1,5 +1,5 @@
 use crate::engine::error::{VfsError, VfsResult};
-use crate::engine::types::{Dentry, FileExtent, SnapshotId, VirtualStat};
+use crate::engine::types::{Dentry, FileExtent, SnapshotId, UnnamedFileImage, VirtualStat};
 use async_trait::async_trait;
 
 #[async_trait]
@@ -32,6 +32,26 @@ pub trait VirtualFileSystem: Send + Sync {
     async fn symlink(&self, target: &str, link_path: &str) -> VfsResult<()>;
     async fn readlink(&self, path: &str) -> VfsResult<String>;
     async fn link(&self, old_path: &str, new_path: &str) -> VfsResult<()>;
+    /// Reserve an inode number for an `O_TMPFILE` file opened in `directory`.
+    /// Nothing becomes visible in the namespace.
+    async fn reserve_unnamed_inode(&self, directory: &str) -> VfsResult<u64> {
+        Err(VfsError::eopnotsupp(format!(
+            "unnamed files are not supported for {directory}"
+        )))
+    }
+    /// Publish an unnamed file under its reserved inode number as
+    /// `destination`, which must not exist (`linkat(AT_EMPTY_PATH)`).
+    async fn link_unnamed_inode(
+        &self,
+        ino: u64,
+        destination: &str,
+        image: UnnamedFileImage<'_>,
+    ) -> VfsResult<()> {
+        let _ = (ino, image);
+        Err(VfsError::eopnotsupp(format!(
+            "unnamed files are not supported for {destination}"
+        )))
+    }
     async fn chmod(&self, path: &str, mode: u32) -> VfsResult<()>;
     async fn chown(&self, path: &str, uid: u32, gid: u32) -> VfsResult<()>;
     async fn lchown(&self, path: &str, uid: u32, gid: u32) -> VfsResult<()> {
