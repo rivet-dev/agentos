@@ -1,10 +1,10 @@
 // Nightly: compares the bundled Python runtime with native CPython.
-import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import { AgentOs } from "../src/index.js";
+import { runNativePython } from "./helpers/native-python.js";
 
 const program = `
 import errno, json, os, sys
@@ -139,9 +139,9 @@ test("Python fd and path operations match native CPython for 32 reproducible see
 	);
 	let vm: AgentOs | undefined;
 	try {
-		const native = spawnSync("python3", ["-c", program, nativeRoot], {
-			encoding: "utf8",
-			timeout: 20_000,
+		const native = await runNativePython(program, [nativeRoot], {
+			directories: [nativeRoot],
+			timeoutMs: 40_000,
 			maxBuffer: 4 * 1024 * 1024,
 		});
 		expect(native.status, native.stderr).toBe(0);

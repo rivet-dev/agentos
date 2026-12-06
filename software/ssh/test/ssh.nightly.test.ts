@@ -8,18 +8,18 @@
  * the kernel exempts, and the WASM ssh client connects out through the
  * kernel's host_net path. Covers batch/key-based exec, host-key
  * verification (known_hosts, StrictHostKeyChecking=accept-new), publickey
- * auth failure, and git-over-ssh (clone + push against host
- * git-upload-pack/git-receive-pack).
+ * auth failure, and git-over-ssh (clone + push against native
+ * git-upload-pack/git-receive-pack running in a pinned Docker image).
  */
 
 import { describe, it, expect, afterEach, beforeAll, afterAll, vi } from 'vitest';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { spawn, spawnSync } from 'node:child_process';
 import { Server as SshServer, utils as sshUtils } from 'ssh2';
 import type { Connection } from 'ssh2';
 import { createWasmVmRuntime } from '@rivet-dev/agentos-test-harness';
+import { hostUser, startIdleDockerFixture, type DockerFixture } from '@rivet-dev/agentos-test-harness/docker';
 import {
   allowAll,
   C_BUILD_DIR,
@@ -36,7 +36,9 @@ vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
 
 const hasSsh = hasWasmBinaries && existsSync(resolve(COMMANDS_DIR, 'ssh'));
 const hasGit = hasWasmBinaries && existsSync(resolve(COMMANDS_DIR, 'git'));
-const hasHostGit = spawnSync('git', ['--version'], { stdio: 'ignore' }).status === 0;
+// Native Git for the git-over-ssh server side runs in this pinned image, never
+// raw on the host.
+const GIT_FIXTURE = resolve(import.meta.dirname, '../../git/test/fixtures/docker/git');
 const hasProxyHelper = hasCWasmBinaries('ssh_proxy_helper');
 const hasSkHelperContract = hasCWasmBinaries('ssh_sk_helper_contract');
 const sshCommandDirs = [C_BUILD_DIR, COMMANDS_DIR].filter((dir) => existsSync(dir));
@@ -130,10 +132,10 @@ function installEchoExecHandler(client: Connection) {
 
 /**
  * exec handler bridging `git-upload-pack '/x.git'` / `git-receive-pack ...`
- * to the host git against a bare repo root — an in-test stand-in for a real
- * SSH git host (what git-shell does on a server).
+ * to native Git in the fixture container against a bare repo root — an
+ * in-test stand-in for a real SSH git host (what git-shell does on a server).
  */
-function installGitExecHandler(client: Connection, repoRoot: string) {
+function installGitExecHandler(client: Connection, repoRoot: string, gitFixture: DockerFixture) {
   client.on('ready', () => {
     client.on('session', (acceptSession) => {
       const session = acceptSession();
@@ -151,7 +153,7 @@ function installGitExecHandler(client: Connection, repoRoot: string) {
         const [, service, requestedPath] = match;
         const repoPath = join(repoRoot, requestedPath.replace(/^\/+/, ''));
         const stream = acceptExec();
-        const child = spawn('git', [service.replace(/^git-/, ''), repoPath]);
+        const child = gitFixture.spawn(['git', service.replace(/^git-/, ''), repoPath]);
         stream.pipe(child.stdin);
         child.stdout.pipe(stream, { end: false });
         child.stderr.pipe(stream.stderr, { end: false });
@@ -653,9 +655,10 @@ describeIf(hasSsh, 'ssh command', () => {
   //
   // This also regresses mixed polling in the runtime: ssh polls a dup'd stdin
   // pipe alongside its host-net socket while Git waits for the remote helper.
-  describeIf(hasGit && hasHostGit, 'git-over-ssh clone/push', () => {
+  describeIf(hasGit, 'git-over-ssh clone/push', () => {
     let keys: TestKeys;
     let server: SshServer;
+    let gitFixture: DockerFixture | undefined;
     let port: number;
     let repoRoot: string;
 
@@ -667,11 +670,17 @@ describeIf(hasSsh, 'ssh command', () => {
     ].join(' ');
     const git = (args: string) => `git ${gitConfig} ${args}`;
 
-    function runHostGit(args: string[], cwd?: string) {
-      const result = spawnSync('git', args, { cwd, encoding: 'utf8' });
+    // Native Git, run as this process's uid/gid against the same absolute
+    // paths: repoRoot is bind-mounted at its host path.
+    async function runNativeGit(args: string[]) {
+      const result = await gitFixture!.run(['git', ...args]);
+      return { status: result.status, stdout: result.stdout.toString('utf8'), stderr: result.stderr.toString('utf8') };
+    }
+    async function nativeGit(args: string[]) {
+      const result = await runNativeGit(args);
       if (result.status !== 0) {
         throw new Error(
-          `host git failed: git ${args.join(' ')}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
+          `native git failed: git ${args.join(' ')}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
         );
       }
     }
@@ -679,29 +688,41 @@ describeIf(hasSsh, 'ssh command', () => {
     beforeAll(async () => {
       keys = generateKeys();
       repoRoot = mkdtempSync(join(tmpdir(), 'agentos-git-ssh-'));
+      gitFixture = await startIdleDockerFixture({
+        context: GIT_FIXTURE,
+        label: 'git',
+        user: hostUser(),
+        env: { HOME: '/tmp' },
+        mounts: [{ source: repoRoot, target: repoRoot }],
+        lifetimeSeconds: 3600,
+      });
       const worktree = join(repoRoot, 'worktree');
       const origin = join(repoRoot, 'origin.git');
 
-      runHostGit(['-c', 'init.defaultBranch=main', 'init', worktree]);
+      await nativeGit(['-c', 'init.defaultBranch=main', 'init', worktree]);
       writeFileSync(join(worktree, 'README.md'), 'remote ssh clone\n');
-      runHostGit(['-C', worktree, 'add', 'README.md']);
-      runHostGit([
+      await nativeGit(['-C', worktree, 'add', 'README.md']);
+      await nativeGit([
         '-C', worktree,
         '-c', 'user.name=agentos', '-c', 'user.email=agentos@example.invalid',
         'commit', '-m', 'seed',
       ]);
-      runHostGit(['clone', '--bare', worktree, origin]);
+      await nativeGit(['clone', '--bare', worktree, origin]);
 
       server = new SshServer({ hostKeys: [keys.hostKey.private] }, (client) => {
         installAuthHandler(client, keys.clientKey.public);
-        installGitExecHandler(client, repoRoot);
+        installGitExecHandler(client, repoRoot, gitFixture!);
       });
       port = await listen(server);
-    });
+      // Covers a cold build of the native Git image when CI did not prebuild it.
+    }, 10 * 60_000);
 
     afterAll(async () => {
-      if (server) await new Promise<void>((r) => server.close(() => r()));
-      rmSync(repoRoot, { recursive: true, force: true });
+      try {
+        if (server) await new Promise<void>((r) => server.close(() => r()));
+      } finally {
+        try { await gitFixture?.stop(); } finally { rmSync(repoRoot, { recursive: true, force: true }); }
+      }
     });
 
     it('rejects a Git clone when the SSH host key differs from known_hosts', async () => {
@@ -763,18 +784,14 @@ describeIf(hasSsh, 'ssh command', () => {
       expect(pushed.exitCode, pushed.stderr).toBe(0);
 
       // Verify the ref really landed in the host-side bare repo.
-      const originRef = spawnSync(
-        'git',
+      const originRef = await runNativeGit(
         ['-C', join(repoRoot, 'origin.git'), 'rev-parse', '--verify', 'refs/heads/ssh-push'],
-        { encoding: 'utf8' },
       );
       expect(originRef.status).toBe(0);
       expect(originRef.stdout.trim()).toMatch(/^[0-9a-f]{40,64}$/);
 
-      const pushedFile = spawnSync(
-        'git',
+      const pushedFile = await runNativeGit(
         ['-C', join(repoRoot, 'origin.git'), 'show', 'refs/heads/ssh-push:pushed.txt'],
-        { encoding: 'utf8' },
       );
       expect(pushedFile.status).toBe(0);
       expect(pushedFile.stdout).toBe('pushed over ssh\n');
@@ -782,15 +799,15 @@ describeIf(hasSsh, 'ssh command', () => {
       // Advance the host-side repository and fetch through the same SSH
       // transport into the existing guest clone.
       const worktree = join(repoRoot, 'worktree');
-      runHostGit(['-C', worktree, 'checkout', '-b', 'fetched-branch']);
+      await nativeGit(['-C', worktree, 'checkout', '-b', 'fetched-branch']);
       writeFileSync(join(worktree, 'fetched.txt'), 'fetched over ssh\n');
-      runHostGit(['-C', worktree, 'add', 'fetched.txt']);
-      runHostGit([
+      await nativeGit(['-C', worktree, 'add', 'fetched.txt']);
+      await nativeGit([
         '-C', worktree,
         '-c', 'user.name=agentos', '-c', 'user.email=agentos@example.invalid',
         'commit', '-m', 'new remote branch',
       ]);
-      runHostGit([
+      await nativeGit([
         '-C', worktree, 'push', join(repoRoot, 'origin.git'),
         'HEAD:refs/heads/fetched-branch',
       ]);

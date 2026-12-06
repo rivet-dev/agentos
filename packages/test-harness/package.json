@@ -15,7 +15,8 @@
 		"./vm": {
 			"types": "./dist/vm-harness.d.ts",
 			"import": "./dist/vm-harness.js"
-		}
+		},
+		"./docker": "./src/docker-fixture.ts"
 	},
 	"scripts": {
 		"build": "tsc",

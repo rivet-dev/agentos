@@ -1,10 +1,11 @@
 // Nightly: compare Python stat metadata with native CPython on Linux.
-import { spawnSync } from "node:child_process";
+// The native side runs in Docker as this uid/gid against a bind mount.
 import { linkSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import { AgentOs } from "../src/index.js";
+import { runNativePython } from "./helpers/native-python.js";
 
 const metadata = `
 import os, json, sys
@@ -34,9 +35,9 @@ test("Python stat and fstat preserve ownership, links, timestamps and inode iden
 	try {
 		writeFileSync(join(root, "file"), "metadata");
 		linkSync(join(root, "file"), join(root, "alias"));
-		const native = spawnSync("python3", ["-c", metadata, root], {
-			encoding: "utf8",
-			timeout: 10_000,
+		const native = await runNativePython(metadata, [root], {
+			directories: [root],
+			timeoutMs: 30_000,
 		});
 		expect(native.status, native.stderr).toBe(0);
 		const uid = process.getuid!();

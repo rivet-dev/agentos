@@ -1,9 +1,13 @@
-// Nightly: requires the non-core Vim command package.
-import { execFileSync } from "node:child_process";
+// Nightly: requires the non-core Vim command package. Native Vim runs in a
+// pinned Docker image (tests/fixtures/docker/vim), never raw on the host.
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+	hostUser,
+	runDockerFixtureCommand,
+} from "@rivet-dev/agentos-test-harness/docker";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentOs } from "../src/index.js";
 import { createTerm, diffGrids } from "./helpers/term-diff.js";
@@ -11,8 +15,9 @@ import { createTerm, diffGrids } from "./helpers/term-diff.js";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, "../../..");
 const VIM_PACKAGE = resolve(REPO_ROOT, "software/vim/dist/package.aospkg");
+const VIM_FIXTURE = join(HERE, "fixtures", "docker", "vim");
 const NATIVE_VIM = "/usr/bin/vim";
-const REF_SCRIPT = join(HERE, "helpers", "native-vim-ref.py");
+const REF_DIRECTORY = "/opt/agentos-vim-reference";
 
 const COLS = 80;
 const ROWS = 24;
@@ -43,7 +48,9 @@ interface Snap {
 const VIM_ARGS = ["-c", "set ruler noshowcmd"];
 const BASENAME = "parity.txt";
 
-function nativeSnaps(file: string): Snap[] {
+// The reference driver and Vim run in Docker as this uid/gid; the reference
+// directory is mounted at its host path so Vim writes the file the test reads.
+async function nativeSnaps(file: string): Promise<Snap[]> {
 	const spec = {
 		vim: NATIVE_VIM,
 		cols: COLS,
@@ -57,11 +64,30 @@ function nativeSnaps(file: string): Snap[] {
 			wait: s.wait,
 		})),
 	};
-	const out = execFileSync("python3", [REF_SCRIPT, JSON.stringify(spec)], {
-		encoding: "utf8",
+	const directory = dirname(file);
+	const result = await runDockerFixtureCommand({
+		context: VIM_FIXTURE,
+		label: "vim",
+		command: [
+			"python3",
+			`${REF_DIRECTORY}/native-vim-ref.py`,
+			JSON.stringify(spec),
+		],
+		user: hostUser(),
+		env: { HOME: "/tmp" },
+		mounts: [
+			{ source: join(HERE, "helpers"), target: REF_DIRECTORY, readOnly: true },
+			{ source: directory, target: directory },
+		],
+		timeoutMs: 60_000,
 		maxBuffer: 32 * 1024 * 1024,
 	});
-	const parsed = JSON.parse(out) as {
+	if (result.status !== 0) {
+		throw new Error(
+			`native Vim reference exited ${result.status}: ${result.stderr.toString("utf8")}`,
+		);
+	}
+	const parsed = JSON.parse(result.stdout.toString("utf8")) as {
 		snaps: { label: string; raw_b64: string }[];
 	};
 	return parsed.snaps.map((s) => ({
@@ -70,9 +96,7 @@ function nativeSnaps(file: string): Snap[] {
 	}));
 }
 
-const canRun = existsSync(VIM_PACKAGE) && existsSync(NATIVE_VIM);
-
-describe.skipIf(!canRun)("vim wasm vs native — 1:1 PTY parity", () => {
+describe("vim wasm vs native — 1:1 PTY parity", () => {
 	let vm: AgentOs | undefined;
 	let referenceDirectory: string | undefined;
 	afterEach(async () => {
@@ -87,13 +111,18 @@ describe.skipIf(!canRun)("vim wasm vs native — 1:1 PTY parity", () => {
 	});
 
 	it("renders identically to native vim through the same key sequence", async () => {
+		if (!existsSync(VIM_PACKAGE)) {
+			throw new Error(
+				`${VIM_PACKAGE} is missing; build it with \`make -C toolchain cmd/vim\` and \`pnpm --filter @agentos-software/vim build\``,
+			);
+		}
 		const { AgentOs } = await import("../src/index.js");
 		const common = (await import("@agentos-software/common")).default;
 		const vimPkg = (await import("@agentos-software/vim")).default;
 
 		// Reference: native vim over a real PTY.
 		referenceDirectory = mkdtempSync(join(tmpdir(), "agentos-vim-reference-"));
-		const native = nativeSnaps(join(referenceDirectory, BASENAME));
+		const native = await nativeSnaps(join(referenceDirectory, BASENAME));
 
 		// Under test: wasm vim as a CHILD of the interactive brush shell (the
 		// `just shell` path), so this exercises PTY-slave inheritance too. Wait for

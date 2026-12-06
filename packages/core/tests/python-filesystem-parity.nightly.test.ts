@@ -1,10 +1,11 @@
 // Nightly: loads the bundled Python runtime and compares with native CPython.
-import { spawnSync } from "node:child_process";
+// The native side runs in Docker as this uid/gid against a bind mount.
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import { AgentOs } from "../src/index.js";
+import { runNativePython } from "./helpers/native-python.js";
 
 const creationModes = `
 import os, json, sys
@@ -36,9 +37,9 @@ test("Python creation modes and umask match Linux, including writes through a mo
 	const nativeRoot = mkdtempSync(join(tmpdir(), "agentos-python-mode-"));
 	let vm: AgentOs | undefined;
 	try {
-		const native = spawnSync("python3", ["-c", creationModes, nativeRoot], {
-			encoding: "utf8",
-			timeout: 10_000,
+		const native = await runNativePython(creationModes, [nativeRoot], {
+			directories: [nativeRoot],
+			timeoutMs: 30_000,
 		});
 		expect(native.status, native.stderr).toBe(0);
 		vm = await AgentOs.create({ defaultSoftware: false });
@@ -114,14 +115,10 @@ test("Python open descriptions survive dup, unlink, chmod, mapping, and append l
 	const nativeRoot = mkdtempSync(join(tmpdir(), "agentos-python-fd-"));
 	let vm: AgentOs | undefined;
 	try {
-		const native = spawnSync(
-			"python3",
-			["-c", descriptorLifetime, nativeRoot],
-			{
-				encoding: "utf8",
-				timeout: 10_000,
-			},
-		);
+		const native = await runNativePython(descriptorLifetime, [nativeRoot], {
+			directories: [nativeRoot],
+			timeoutMs: 30_000,
+		});
 		expect(native.status, native.stderr).toBe(0);
 		vm = await AgentOs.create({ defaultSoftware: false });
 		const guest = await vm.process.execFile(
@@ -176,9 +173,9 @@ test("Python failed descriptor admission preserves an O_TRUNC target", async () 
 	const nativeRoot = mkdtempSync(join(tmpdir(), "agentos-python-admission-"));
 	let vm: AgentOs | undefined;
 	try {
-		const native = spawnSync("python3", ["-c", failedOpen, nativeRoot], {
-			encoding: "utf8",
-			timeout: 10_000,
+		const native = await runNativePython(failedOpen, [nativeRoot], {
+			directories: [nativeRoot],
+			timeoutMs: 30_000,
 		});
 		expect(native.status, native.stderr).toBe(0);
 		expect(JSON.parse(native.stdout)).toEqual([

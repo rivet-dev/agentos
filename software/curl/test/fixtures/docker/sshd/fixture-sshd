@@ -1,0 +1,21 @@
+#!/bin/sh
+# Serve /srv/fixture (a host directory) as user `agentos`, which carries the
+# host test's uid/gid so uploaded files stay readable and removable by the test.
+# Writes host_key.pub, client_key and client_key.pub into /srv/fixture.
+set -eu
+: "${FIXTURE_UID:?set FIXTURE_UID to the host test uid}"
+: "${FIXTURE_GID:?set FIXTURE_GID to the host test gid}"
+dir=/srv/fixture
+[ -d "$dir" ] || { echo "mount the fixture directory at $dir" >&2; exit 2; }
+groupadd --non-unique --gid "$FIXTURE_GID" agentos
+useradd --non-unique --uid "$FIXTURE_UID" --gid "$FIXTURE_GID" --home-dir "$dir" --no-create-home --shell /bin/sh agentos
+# A locked account (useradd's default "!" password) is refused even for public keys.
+usermod --password '*' agentos
+ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/fixture_host_key
+ssh-keygen -q -t ed25519 -N '' -f "$dir/client_key"
+cp "$dir/client_key.pub" "$dir/authorized_keys"
+chmod 600 "$dir/authorized_keys"
+cp /etc/ssh/fixture_host_key.pub "$dir/host_key.pub"
+chown "$FIXTURE_UID:$FIXTURE_GID" "$dir/client_key" "$dir/client_key.pub" "$dir/authorized_keys" "$dir/host_key.pub"
+/usr/sbin/sshd -t -f /etc/ssh/fixture_sshd_config
+exec /usr/sbin/sshd -D -e -f /etc/ssh/fixture_sshd_config

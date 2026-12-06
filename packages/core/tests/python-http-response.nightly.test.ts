@@ -1,9 +1,8 @@
-import { execFile } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { promisify } from "node:util";
 import { expect, test } from "vitest";
 import { AgentOs } from "../src/index.js";
+import { runNativePython } from "./helpers/native-python.js";
 
 const program = `
 import urllib.request, urllib.error, json, sys
@@ -36,9 +35,12 @@ test("Python HTTP partial reads, EOF, close and error bodies match native CPytho
 	const url = `http://127.0.0.1:${port}`;
 	let vm: AgentOs | undefined;
 	try {
-		const native = await promisify(execFile)("python3", ["-c", program, url], {
-			timeout: 10_000,
+		// The native client shares the host network to reach the loopback server.
+		const native = await runNativePython(program, [url], {
+			hostNetwork: true,
+			timeoutMs: 30_000,
 		});
+		expect(native.status, native.stderr).toBe(0);
 		vm = await AgentOs.create({
 			defaultSoftware: false,
 			permissions: { network: "allow" },

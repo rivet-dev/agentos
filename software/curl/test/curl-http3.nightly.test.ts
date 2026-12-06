@@ -4,19 +4,21 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
-import type { ChildProcess } from 'node:child_process';
-import { nativeExec, payload, quote, unusedPort, startFixture, stopFixture, ready, withVm } from './fixtures/protocol-harness';
+import { startDockerFixture, type DockerFixture } from '@rivet-dev/agentos-test-harness';
+import { nativeExec, payload, quote, unusedUdpPort, withVm } from './fixtures/protocol-harness';
+
+// Upstream nghttpx and the native HTTP/3 reference curl run in a pinned Docker
+// image (fixtures/docker/http3), never raw on the host. nghttpx proxies to the
+// byte-checking backend this test runs on host loopback, so the container
+// shares the host network and binds its QUIC frontend to 127.0.0.1 only.
 
 describe('curl real ngtcp2 HTTP/3 parity', () => {
   let directory: string, port: number;
-  let server: ChildProcess;
+  let server: DockerFixture | undefined;
   let backend: Server;
   let files: Record<string, Uint8Array>;
   const url = () => `https://127.0.0.1:${port}/payload`;
   beforeAll(async () => {
-    const nghttpx = process.env.AGENTOS_NGHTTPX_HTTP3_SERVER;
-    const nativeCurl = process.env.AGENTOS_NATIVE_HTTP3_CURL;
-    if (!nghttpx || !nativeCurl) throw new Error('Set AGENTOS_NGHTTPX_HTTP3_SERVER to pinned upstream nghttpx with HTTP/3 and AGENTOS_NATIVE_HTTP3_CURL to a native HTTP/3 curl; this parity gate cannot skip protocol dependencies');
     directory = mkdtempSync(join(tmpdir(), 'curl-http3-'));
     writeFileSync(join(directory, 'payload'), payload);
     await nativeExec('openssl', ['req', '-new', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1', '-keyout', join(directory, 'key.pem'), '-out', join(directory, 'cert.pem')], {timeout: 10000, maxBuffer: 65536});
@@ -39,16 +41,22 @@ describe('curl real ngtcp2 HTTP/3 parity', () => {
     backend.requestTimeout = 5000;
     backend.listen(0, '127.0.0.1'); await once(backend, 'listening');
     const backendPort = (backend.address() as {port: number}).port;
-    port = await unusedPort(true);
-    server = startFixture(resolve(import.meta.dirname, 'fixtures/http3-proxy.sh'), [nghttpx, String(port), join(directory, 'key.pem'), join(directory, 'cert.pem'), String(backendPort)]);
-    await ready(server, async () => {
-      const result = await nativeExec(nativeCurl, ['--http3-only', '--cacert', join(directory, 'cert.pem'), '--max-time', '1', '-sS', url()], {timeout: 1500, maxBuffer: 256 * 1024, encoding: 'buffer'});
-      expect(result.stdout).toEqual(payload);
+    port = await unusedUdpPort();
+    server = await startDockerFixture({
+      context: resolve(import.meta.dirname, 'fixtures/docker/http3'),
+      label: 'nghttpx-http3',
+      hostNetwork: true,
+      mounts: [{ source: directory, target: '/fixture', readOnly: true }],
+      command: ['nghttpx', '--conf=/dev/null', '--workers=1', `--frontend=127.0.0.1,${port};quic`, `--backend=127.0.0.1,${backendPort}`, '--frontend-quic-idle-timeout=5s', '/fixture/key.pem', '/fixture/cert.pem'],
+      ready: async fixture => {
+        const body = await fixture.exec(['curl', '--http3-only', '--cacert', '/fixture/cert.pem', '--max-time', '1', '-sS', url()], {timeoutMs: 5000, maxBuffer: 256 * 1024});
+        expect(body).toEqual(payload);
+      },
     });
     files = {'ca.pem': readFileSync(join(directory, 'cert.pem')), payload};
-  }, 45000);
+  }, 30 * 60_000);
   afterAll(async () => {
-    try { await stopFixture(server); }
+    try { await server?.stop(); }
     finally {
       try {
         if (backend) { backend.closeAllConnections(); await new Promise<void>((resolve, reject) => backend.close(error => error ? reject(error) : resolve())); }

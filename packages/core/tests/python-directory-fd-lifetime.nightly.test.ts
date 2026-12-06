@@ -1,10 +1,10 @@
 // Nightly: compares directory descriptor ownership with native CPython.
-import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import { AgentOs } from "../src/index.js";
+import { runNativePython } from "./helpers/native-python.js";
 
 const program = `
 import errno, json, os, stat, subprocess, sys
@@ -93,9 +93,9 @@ test("Python directory fds consume the descriptor budget and retain Linux lifeti
 	const nativeRoot = mkdtempSync(join(tmpdir(), "agentos-python-dirfd-"));
 	let vm: AgentOs | undefined;
 	try {
-		const native = spawnSync("python3", ["-c", program, nativeRoot], {
-			encoding: "utf8",
-			timeout: 10_000,
+		const native = await runNativePython(program, [nativeRoot], {
+			directories: [nativeRoot],
+			timeoutMs: 30_000,
 		});
 		expect(native.status, native.stderr).toBe(0);
 		const nativeRow = JSON.parse(native.stdout);
