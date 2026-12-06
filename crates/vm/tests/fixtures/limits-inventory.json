@@ -2825,7 +2825,7 @@
 		"name": "TRAILING_OUTPUT_DRAIN_MAX_MS",
 		"path": "packages/core/src/kernel-proxy.ts",
 		"class": "policy-deferred",
-		"rationale": "Fixed post-exit output drain grace period in the kernel proxy; no caller-configured drain timeout."
+		"rationale": "Bounded wait for the ordered process_exited event after an exit learned off the event lane (local kill, snapshot fallback); no caller-configured drain timeout."
 	},
 	{
 		"name": "DEFAULT_AGENTOS_PACKAGE_MAX_MOUNTS",
