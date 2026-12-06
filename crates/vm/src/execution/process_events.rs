@@ -1372,12 +1372,14 @@ where
                             .map(PolledExecutionEvent::unreserved),
                     };
                     let Some(event) = event else { continue };
-                    let source_remains = self.vms.get(&vm_id).is_some_and(|vm| {
-                        vm.active_processes.get(&process_id).is_some_and(|process| {
-                            process.has_queued_execution_events()
-                                || process.execution.has_pending_events()
-                        })
-                    });
+                    let source_remains = match self.vms.get(&vm_id).and_then(|vm| {
+                        vm.active_processes
+                            .get(&process_id)
+                            .map(ActiveProcess::has_pending_source_events)
+                    }) {
+                        Some(remains) => remains?,
+                        None => false,
+                    };
                     if Self::internal_execution_event(event.event()) {
                         let PolledExecutionEvent { event, reservation } = event;
                         if let Some(vm) = self.vms.handle(&vm_id) {
