@@ -7,6 +7,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { discoverPackages, sidecarPlatforms } from "./packages.js";
 import { preparePackedNpm, readPackedNpm } from "./packed-npm.js";
+import { SIDECAR_PLATFORM_TARGETS } from "./sidecar-assets.js";
 
 test("packs the discovered release set and verifies identity and digest before publish", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "packed-npm-"));
@@ -21,6 +22,17 @@ test("packs the discovered release set and verifies identity and digest before p
 			await writeFile(join(path, "package.json"), JSON.stringify({ name: pkg.name, version }));
 			return { ...pkg, dir: path };
 		}));
+		const core = fixtures.find(({ name }) => name === "@rivet-dev/agentos");
+		assert.ok(core);
+		await assert.rejects(
+			preparePackedNpm(fixtures, version, join(dir, "unchecked")),
+			/sidecar-checksums\.json/,
+		);
+		const assets = Object.fromEntries(platforms.map((platform) => [
+			SIDECAR_PLATFORM_TARGETS[platform],
+			{ sha256: "a".repeat(64), size: 1 },
+		]));
+		await writeFile(join(core.dir, "sidecar-checksums.json"), JSON.stringify({ version, assets }));
 		await preparePackedNpm(fixtures, version, output);
 		const packed = await readPackedNpm(output, version, platforms);
 		assert.deepEqual(packed.map(({ name }) => name), packages.map(({ name }) => name));

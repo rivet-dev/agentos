@@ -94,10 +94,12 @@ pub struct AgentOsConfig {
     pub limits: Option<AgentOsLimits>,
     /// Sidecar placement/config. Default: shared `default` pool.
     pub sidecar: Option<AgentOsSidecarConfig>,
-    /// Absolute path to the `agentos-sidecar` binary, resolved from the npm
-    /// package on the TypeScript side. Threaded to `SidecarProcess::spawn`
-    /// (mirroring rivetkit's `engine_binary_path`) instead of relying on the
-    /// `AGENTOS_SIDECAR_BIN` env var. `None` falls back to env, then `PATH`.
+    /// Absolute path to the `agentos-sidecar` binary. Threaded to
+    /// `SidecarProcess::spawn` (mirroring rivetkit's `engine_binary_path`)
+    /// instead of relying on the `AGENTOS_SIDECAR_BIN` env var. `None` falls
+    /// back to `AGENTOS_SIDECAR_BIN`, then `agentos-sidecar` on `PATH`, then a
+    /// verified download cached under `$XDG_CACHE_HOME/agentos` (see
+    /// `sidecar_binary.rs`).
     pub sidecar_binary_path: Option<String>,
 }
 

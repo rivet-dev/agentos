@@ -6,9 +6,8 @@ skill: true
 
 `@rivet-dev/agentos` runs the same VM runtime without Rivet actor
 lifecycle. Your application owns VM identity, persistence, and disposal.
-Its native sidecar and platform package must match the installed agentOS
-version. If resolution reports a missing or mismatched binary, reinstall the
-packages; `AGENTOS_SIDECAR_BIN` can select a custom local build.
+Its native sidecar binary is downloaded on first use; see
+[Native sidecar binary](#native-sidecar-binary) for offline installs.
 
 <CodeSnippet file="examples/quickstart/hello-world/index.ts" />
 
@@ -33,6 +32,52 @@ The sidecar uses the `agent_os` defaults profile unless `defaultsProfile` is
 DNS access by default, including model-provider endpoints. Explicit
 `permissions` can grant additional access. Secure Exec selects the secure
 profile automatically.
+
+## Native sidecar binary
+
+VMs run in a native `agentos-sidecar` process. `npm install @rivet-dev/agentos`
+does not install that binary. The first VM created on a host downloads the
+binary for the installed agentOS version (about 160 MB on Linux x64) and
+caches it, so later VMs and processes start without a download.
+
+agentOS uses the first binary it finds:
+
+1. `AGENTOS_SIDECAR_BIN`, an absolute path to a binary you provide.
+2. An installed `@rivet-dev/agentos-sidecar-<platform>` package at exactly the
+   same version.
+3. The cache, `$XDG_CACHE_HOME/agentos/<version>/<target>/agentos-sidecar`
+   (`~/.cache` when `XDG_CACHE_HOME` is unset).
+4. A download from
+   `https://releases.rivet.dev/agent-os/<version>/sidecar/`. The binary must
+   match the SHA-256 digest and size published inside `@rivet-dev/agentos`, or
+   it is discarded and VM creation fails with a `SidecarBinaryError` whose
+   `code` is `integrity_mismatch`.
+
+Concurrent processes share one download. Supported platforms are Linux x64 and
+arm64 with glibc, and macOS x64 and arm64.
+
+### Offline and air-gapped installs
+
+Install the sidecar bundle at the same version as `@rivet-dev/agentos`. npm
+installs only the platform package for the current host, and agentOS uses it
+without network access:
+
+```bash
+npm install @rivet-dev/agentos@<version> @rivet-dev/agentos-sidecar@<version>
+```
+
+Alternatively, copy a binary onto the host and set `AGENTOS_SIDECAR_BIN`, or
+pre-populate the cache directory above, for example in a container image.
+
+| Variable | Effect |
+|---|---|
+| `AGENTOS_SIDECAR_BIN` | Use this binary and skip every other step. |
+| `AGENTOS_SIDECAR_DOWNLOAD_URL` | Download from a mirror instead of `https://releases.rivet.dev/agent-os`. Mirror the `<version>/sidecar/agentos-sidecar-<target>` layout. |
+| `AGENTOS_SIDECAR_DOWNLOAD_TIMEOUT_MS` | Whole-download deadline; defaults to 600000 (10 minutes). |
+| `XDG_CACHE_HOME` | Parent of the `agentos` cache directory. |
+
+`resolveSidecarBinary()` performs the same resolution ahead of time, for
+example in a deploy step that warms the cache.
 
 ## WASM execution
 

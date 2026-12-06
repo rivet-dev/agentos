@@ -17,3 +17,10 @@ candidate release binary was 151 MiB and had not been stripped. Pipboy reported
 600 MB budgets. Those budget errors remain visible; they are not a measurement
 of the candidate release's native package sizes. A full release-size comparison
 requires the candidate native platform artifacts to be supplied or published.
+
+Since `@rivet-dev/agentos` stopped depending on `@rivet-dev/agentos-sidecar`,
+no measured package pulls a native sidecar into its install closure, so the
+footprint check measures only the packages under test and no longer reports the
+registry's `@latest` sidecar. The sidecar is downloaded into the user cache on
+first VM creation; its size is the native check's binary measurement. Offline
+installs that add the `@rivet-dev/agentos-sidecar` bundle are not measured.

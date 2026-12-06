@@ -1,7 +1,7 @@
 {
 	"name": "@rivet-dev/agentos-sidecar",
 	"version": "0.0.1",
-	"description": "Platform-specific resolver for the agentOS native sidecar binary",
+	"description": "Offline bundle of the agentOS native sidecar binary for its platform",
 	"license": "Apache-2.0",
 	"repository": {
 		"type": "git",

@@ -30,6 +30,7 @@ pub mod net;
 mod output_replay;
 pub mod process;
 pub mod sidecar;
+mod sidecar_binary;
 pub mod software;
 pub mod software_registry;
 pub mod stream;
@@ -121,6 +122,7 @@ pub use sidecar::{
     AgentOsSidecarExecutorConfig, AgentOsSidecarPlacement, AgentOsSidecarProtocolConfig,
     AgentOsSidecarRuntimeConfig, SidecarState,
 };
+pub use sidecar_binary::resolve_sidecar_binary;
 pub use stream::{ByteStream, Subscription};
 
 pub use config::{

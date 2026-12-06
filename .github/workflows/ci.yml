@@ -584,6 +584,9 @@ jobs:
       - run: pnpm --dir packages/core test:pr
         env:
           AGENTOS_SIDECAR_BIN: ${{ github.workspace }}/ci-artifacts/agentos-sidecar/agentos-sidecar
+      # On-demand sidecar download: cache, lock, checksum, and size checks
+      # against a local server. Needs no sidecar binary.
+      - run: pnpm --dir packages/core exec vitest run tests/binary.test.ts
       - name: Test focused runtime compatibility regressions
         timeout-minutes: 2
         working-directory: packages/core

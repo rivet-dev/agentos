@@ -13,7 +13,7 @@ export function renderFootprint(c: FootprintComparison): string {
 		"",
 	];
 	out.push(
-		"> **Native binary provenance:** The sidecar meta package and its platform binaries resolve from the registry's published `@latest`, even when workspace packages were packed from this checkout. These install sizes and budget checks do not measure candidate native binaries. The separate native check measures candidate binaries when it runs.",
+		"> **Native binary provenance:** `@rivet-dev/agentos` no longer installs the native sidecar; it downloads the matching verified binary on first use, so this PR's install sizes contain no native sidecar. The optional `@rivet-dev/agentos-sidecar` offline bundle is not measured here. A base packed before that change still resolves the sidecar from the registry's published `@latest`. The separate native check measures this PR's candidate binary, which is the first-use download.",
 		"",
 	);
 	if (c.latestOverBudget.length > 0) {

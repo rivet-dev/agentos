@@ -6,7 +6,10 @@ import * as path from "node:path";
 import * as posixPath from "node:path/posix";
 import { fileURLToPath } from "node:url";
 import "./stdio-client.js";
-import { resolvePublishedSidecarBinary } from "./binary.js";
+import {
+	resolvePublishedSidecarBinary,
+	resolveSidecarBinary,
+} from "./binary.js";
 import { findCargoBinary, resolveCargoBinary } from "./cargo.js";
 import type { JsRuntimeConfig } from "./generated/JsRuntimeConfig.js";
 import type { PermissionsPolicy } from "./generated/PermissionsPolicy.js";
@@ -2083,6 +2086,17 @@ export function resolveNodeRuntimeSidecarBinary(): string {
 	return ensureSidecarBinary();
 }
 
+/** Like {@link resolveNodeRuntimeSidecarBinary}, but downloads a missing published binary. */
+async function ensureSidecarBinaryAsync(): Promise<string> {
+	if (
+		process.env.AGENTOS_SIDECAR_BIN ||
+		!fsSync.existsSync(path.join(REPO_ROOT, "Cargo.toml"))
+	) {
+		return resolveSidecarBinary();
+	}
+	return ensureSidecarBinary();
+}
+
 function createBootstrapEntries(commandNames: string[]): RootFilesystemEntry[] {
 	const entries: RootFilesystemEntry[] = [
 		{
@@ -3463,12 +3477,15 @@ class NativeKernel implements Kernel {
 			bootstrapEntries: [],
 		};
 
+		const sidecarCommand = this.options.sidecar
+			? undefined
+			: await ensureSidecarBinaryAsync();
 		const client =
 			this.options.sidecar ??
 			this.measureSyncBoot("sidecar_spawn", () =>
 				SidecarProcess.spawn({
 					cwd: REPO_ROOT,
-					command: ensureSidecarBinary(),
+					command: sidecarCommand,
 					args: [],
 					gracefulExitMs: 100,
 					forceExitMs: 100,

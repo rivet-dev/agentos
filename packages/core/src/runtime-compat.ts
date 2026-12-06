@@ -6,7 +6,7 @@ import * as posixPath from "node:path/posix";
 import { fileURLToPath } from "node:url";
 import type { NodeModulesMountConfig } from "./host-dir-mount.js";
 import { handleJsBridgeCall } from "./js-bridge-handler.js";
-import { resolvePublishedSidecarBinary } from "./sidecar/binary.js";
+import { resolveSidecarBinary } from "./sidecar/binary.js";
 import { findCargoBinary, resolveCargoBinary } from "./sidecar/cargo.js";
 import { serializePermissionsForSidecar } from "./sidecar/permissions.js";
 import {
@@ -1438,14 +1438,14 @@ function sidecarBinaryNeedsBuild(): boolean {
 	);
 }
 
-function ensureSidecarBinary(): string {
+async function ensureSidecarBinary(): Promise<string> {
 	// A published install has no in-repo Cargo workspace to build from: resolve
 	// the prebuilt platform binary (or the AGENTOS_SIDECAR_BIN override).
 	if (
 		process.env.AGENTOS_SIDECAR_BIN ||
 		!fsSync.existsSync(path.join(REPO_ROOT, "Cargo.toml"))
 	) {
-		return resolvePublishedSidecarBinary();
+		return resolveSidecarBinary();
 	}
 	if (
 		ensuredSidecarBinary &&
@@ -2557,7 +2557,7 @@ class NativeKernel implements Kernel {
 
 		const client = SidecarProcess.spawn({
 			cwd: REPO_ROOT,
-			command: ensureSidecarBinary(),
+			command: await ensureSidecarBinary(),
 			args: [],
 		});
 		const session = await client.authenticateAndOpenSession();

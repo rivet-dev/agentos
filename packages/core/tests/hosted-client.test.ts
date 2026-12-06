@@ -61,4 +61,36 @@ if (typeof api.AgentOs !== 'function' || typeof api.createAgentOsClient !== 'fun
 		);
 		expect(result.status, result.error?.message ?? result.stderr).toBe(0);
 	});
+
+	test("reports the optional rivetkit peer when it is not installed", () => {
+		const index = fileURLToPath(new URL("../dist/index.js", import.meta.url));
+		const result = spawnSync(
+			process.execPath,
+			[
+				"--input-type=module",
+				"-e",
+				`import { createRequire } from 'node:module';
+const Module = createRequire(import.meta.url)('node:module');
+const original = Module._resolveFilename;
+Module._resolveFilename = function(name, ...args) {
+  if (name === 'rivetkit/client' || name === 'rivetkit') {
+    const error = new Error("Cannot find module '" + name + "'");
+    error.code = 'MODULE_NOT_FOUND';
+    throw error;
+  }
+  return original.call(this, name, ...args);
+};
+const api = await import(${JSON.stringify(pathToFileURL(index).href)});
+try {
+  api.createAgentOsClient('http://127.0.0.1:1');
+  throw Error('expected a missing rivetkit error');
+} catch (error) {
+  if (!(error instanceof api.HostedTransportUnavailableError)) throw error;
+  if (!error.message.includes('npm install rivetkit')) throw Error('missing install hint: ' + error.message);
+}`,
+			],
+			{ timeout: 10_000, maxBuffer: 64 * 1024, encoding: "utf8" },
+		);
+		expect(result.status, result.error?.message ?? result.stderr).toBe(0);
+	});
 });

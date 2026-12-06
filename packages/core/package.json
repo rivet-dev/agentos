@@ -6,6 +6,7 @@
 	"main": "./dist/index.js",
 	"types": "./dist/index.d.ts",
 	"files": [
+		"sidecar-checksums.json",
 		"dist",
 		"README.md"
 	],
@@ -155,8 +156,6 @@
 		"test:source": "node --test --test-timeout=30000 tests/sidecar-disposal-source.test.mjs tests/vm-disposal-source.test.mjs tests/vm-loss-source.test.mjs tests/stdio-disposal-source.test.mjs tests/pending-creation-source.test.mjs tests/shared-recovery-source.test.mjs tests/test-runtime-lifecycle-source.test.mjs tests/test-runtime-owned-process-source.test.mjs"
 	},
 	"dependencies": {
-		"rivetkit": "catalog:rivetkit",
-		"@rivet-dev/agentos-sidecar": "workspace:*",
 		"@xterm/headless": "^6.0.0",
 		"croner": "^10.0.1",
 		"long-timeout": "^0.1.1",
@@ -164,7 +163,16 @@
 		"zod-to-json-schema": "^3.25.2",
 		"@rivetkit/bare-ts": "^0.6.2"
 	},
+	"peerDependencies": {
+		"rivetkit": "catalog:rivetkit"
+	},
+	"peerDependenciesMeta": {
+		"rivetkit": {
+			"optional": true
+		}
+	},
 	"devDependencies": {
+		"rivetkit": "catalog:rivetkit",
 		"@effect/platform-node": "4.0.5",
 		"effect": "4.0.5",
 		"esbuild": "0.27.4",

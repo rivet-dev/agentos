@@ -14,6 +14,9 @@ there is no actor server or generated transport client.
 npm install @rivet-dev/agentos
 ```
 
+The first VM downloads the native sidecar binary once and caches it. For
+offline installs, see [Native sidecar binary](/agentos/docs/embedded#native-sidecar-binary).
+
 ## Create a VM
 
 <CodeSnippet file="examples/embedded/vm.ts" region="boot" />

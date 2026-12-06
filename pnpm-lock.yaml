@@ -125,6 +125,9 @@ importers:
       '@rivet-dev/agentos':
         specifier: workspace:*
         version: link:../../packages/core
+      rivetkit:
+        specifier: catalog:rivetkit
+        version: 3.0.7(ws@8.22.0(bufferutil@4.1.0))
     devDependencies:
       '@types/node':
         specifier: ^22.10.2
@@ -939,9 +942,6 @@ importers:
 
   packages/core:
     dependencies:
-      '@rivet-dev/agentos-sidecar':
-        specifier: workspace:*
-        version: link:../sidecar
       '@rivetkit/bare-ts':
         specifier: ^0.6.2
         version: 0.6.2
@@ -954,9 +954,6 @@ importers:
       long-timeout:
         specifier: ^0.1.1
         version: 0.1.1
-      rivetkit:
-        specifier: catalog:rivetkit
-        version: 3.0.7(ws@8.22.0(bufferutil@4.1.0))
       zod:
         specifier: ^4.6.6
         version: 4.6.7
@@ -1051,6 +1048,9 @@ importers:
       esbuild:
         specifier: 0.27.4
         version: 0.27.4
+      rivetkit:
+        specifier: catalog:rivetkit
+        version: 3.0.7(ws@8.22.0(bufferutil@4.1.0))
       sandbox-agent:
         specifier: ^0.4.2
         version: 0.4.2(@vercel/sandbox@2.8.0)(dockerode@4.0.10)(get-port@7.2.0)(zod@4.6.7)

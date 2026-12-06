@@ -1345,6 +1345,9 @@ const FS_ALLOW: &[&str] = &[
     // Trusted client package resolver owns its content-addressed host cache,
     // artifact locks and explicitly supplied local package sources.
     "crates/client/src/software.rs",
+    // Trusted client sidecar resolver owns its verified binary cache, temp
+    // downloads and cross-process lock under the user cache directory.
+    "crates/client/src/sidecar_binary.rs",
     // Tar-backed read-only VFS: mmaps the trusted, client-configured package
     // tar from the host and serves member byte ranges without extracting.
     // Same sanctioned read-only host-source boundary as host_dir.rs (the tar is
@@ -1416,6 +1419,9 @@ const NET_ALLOW: &[&str] = &[
     "crates/client/src/software.rs",
     // Trusted client resolves digest-pinned registry manifests on the host.
     "crates/client/src/software_registry.rs",
+    // Trusted client downloads the checksum-pinned sidecar release asset on
+    // the host before any VM exists; this is not guest egress.
+    "crates/client/src/sidecar_binary.rs",
 ];
 
 /// process: OS subprocess creation.
@@ -1444,6 +1450,9 @@ const PROCESS_ALLOW: &[&str] = &[
 const ENV_ALLOW: &[&str] = &[
     "crates/sidecar-client/src/transport.rs",
     "crates/client/src/sidecar.rs",
+    // Sidecar binary override, download URL/timeout and cache location are
+    // trusted host configuration, never guest env.
+    "crates/client/src/sidecar_binary.rs",
     // Host registry URL override is trusted client configuration, never guest env.
     "crates/client/src/software_registry.rs",
     // Native sidecar composition reads trusted process/bootstrap configuration.
