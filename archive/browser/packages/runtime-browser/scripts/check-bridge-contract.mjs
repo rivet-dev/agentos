@@ -224,7 +224,6 @@ const browserUnsupportedContractGlobals = new Set([
 	"_processExec",
 	"_processExecFdImageCommit",
 	"_processTakeSignal",
-	"_processWasmSyncRpc",
 	"_ptySetRawMode",
 	"_pythonRpc",
 	"_pythonStdinRead",

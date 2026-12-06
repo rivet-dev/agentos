@@ -10065,7 +10065,6 @@ where
                 | HostNetworkOperation::PeerAddress { .. }
                 | HostNetworkOperation::GetOption { .. }
                 | HostNetworkOperation::SetOption { .. }
-                | HostNetworkOperation::Poll { .. }
                 | HostNetworkOperation::TlsConnect { .. }) => (
                     host_dispatch::service_descendant_managed_fd_network_operation(
                         &bridge,
@@ -11789,7 +11788,6 @@ where
                             | crate::executor::host::NetworkOperation::PeerAddress { .. }
                             | crate::executor::host::NetworkOperation::GetOption { .. }
                             | crate::executor::host::NetworkOperation::SetOption { .. }
-                            | crate::executor::host::NetworkOperation::Poll { .. }
                             | crate::executor::host::NetworkOperation::TlsConnect { .. }
                             | crate::executor::host::NetworkOperation::ManagedBindUnix { .. }
                             | crate::executor::host::NetworkOperation::ManagedBindConnectedUnix { .. }

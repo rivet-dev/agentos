@@ -788,25 +788,20 @@ fn javascript_execution_v8_preserves_binary_args_for_every_sync_rpc_method() {
             wasm_module_bytes: None,
             inline_code: Some(String::from(
                 r#"
+if (typeof _processWasmSyncRpc !== "undefined") {
+  throw new Error("the removed WASM sync RPC bridge is visible to guest JavaScript");
+}
 const payload = Buffer.from([0, 255, 1, 128]);
-_processWasmSyncRpc.applySync(void 0, [
-  "process.fd_sendmsg_rights",
-  7,
-  payload,
-  [8],
-]);
+_childProcessStdinWrite.applySync(void 0, ["child-7", 7, payload, [8]]);
 console.log("BINARY_SYNC_RPC_OK");
 "#,
             )),
         })
         .expect("start JavaScript execution");
 
-    let request = expect_next_sync_rpc(&mut execution, "binary WASM sync RPC");
-    assert_eq!(request.method, "process.wasm_sync_rpc");
-    assert_eq!(
-        request.args.first(),
-        Some(&json!("process.fd_sendmsg_rights"))
-    );
+    let request = expect_next_sync_rpc(&mut execution, "binary sync RPC");
+    assert_eq!(request.method, "child_process.write_stdin");
+    assert_eq!(request.args.first(), Some(&json!("child-7")));
     assert_eq!(
         request.raw_bytes_args.get(&2),
         Some(&vec![0, 255, 1, 128]),
@@ -814,7 +809,7 @@ console.log("BINARY_SYNC_RPC_OK");
     );
     execution
         .respond_sync_rpc_success(request.id, json!(0))
-        .expect("respond to binary WASM sync RPC");
+        .expect("respond to binary sync RPC");
 
     let result = execution.wait().expect("wait for JavaScript execution");
     assert_eq!(

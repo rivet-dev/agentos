@@ -3,158 +3,6 @@ use crate::filesystem::{javascript_fs_stat_value, javascript_sync_rpc_path_arg};
 use crate::state::ManagedHostNetRoute;
 use agentos_vm_kernel::vfs::{VirtualTimeSpec, VirtualUtimeSpec};
 
-const ALLOWED_WASM_PROCESS_SYNC_RPCS: &[&str] = &[
-    "process.umask",
-    "process.exec_image_open",
-    "process.exec_image_open_fd",
-    "process.exec_image_read",
-    "process.exec_image_close",
-    "process.image",
-    "__kernel_tcgetattr",
-    "__kernel_tcsetattr",
-    "__kernel_tcgetpgrp",
-    "__kernel_tcsetpgrp",
-    "__kernel_tcgetsid",
-    "__kernel_tty_set_size",
-    "process.getrlimit",
-    "process.setrlimit",
-    "process.getuid",
-    "process.getgid",
-    "process.geteuid",
-    "process.getegid",
-    "process.getresuid",
-    "process.getresgid",
-    "process.getgroups",
-    "process.getpwuid",
-    "process.getpwnam",
-    "process.getpwent",
-    "process.getgrgid",
-    "process.getgrnam",
-    "process.getgrent",
-    "process.setuid",
-    "process.seteuid",
-    "process.setreuid",
-    "process.setresuid",
-    "process.setgid",
-    "process.setegid",
-    "process.setregid",
-    "process.setresgid",
-    "process.setgroups",
-    "fs.accessSync",
-    "fs.blockingIoTimeoutMsSync",
-    "fs.chmodForProcessSync",
-    "fs.chownSync",
-    "fs.collapseRangeSync",
-    "fs.fallocateSync",
-    "fs.fiemapSync",
-    "fs.fiemapAtSync",
-    "fs.fgetxattrSync",
-    "fs.flistxattrSync",
-    "fs.fsetxattrSync",
-    "fs.fremovexattrSync",
-    "fs.getxattrSync",
-    "fs.insertRangeSync",
-    "fs.lchownSync",
-    "fs.linkFdSync",
-    "fs.listxattrSync",
-    "fs.mknodSync",
-    "fs.namedFifoPeerReadySync",
-    "fs.openTmpfileSync",
-    "fs.punchHoleSync",
-    "fs.remountSync",
-    "fs.removexattrSync",
-    "fs.renameAt2Sync",
-    "fs.setxattrSync",
-    "fs.statfsSync",
-    "fs.truncateForProcessSync",
-    "fs.zeroRangeSync",
-    "process.getpgid",
-    "process.setpgid",
-    "process.waitpid_transition",
-    "process.waitpid",
-    "process.itimer_real",
-    "process.signal_begin",
-    "process.signal_end",
-    "process.signal_mask",
-    "process.signal_mask_scope_begin",
-    "process.signal_mask_scope_end",
-    "process.fd_pipe",
-    "process.fd_open",
-    "process.path_open_at",
-    "process.path_mkdir_at",
-    "process.path_stat_at",
-    "process.path_statfs_at",
-    "process.path_chmod_at",
-    "process.path_chown_at",
-    "process.path_utimes_at",
-    "process.path_link_at",
-    "process.path_readlink_at",
-    "process.path_remove_dir_at",
-    "process.path_rename_at",
-    "process.path_symlink_at",
-    "process.path_unlink_at",
-    "process.random_get",
-    "process.clock_time",
-    "process.clock_resolution",
-    "process.sleep",
-    "process.system_identity",
-    "process.fd_snapshot",
-    "process.fd_bootstrap",
-    "process.hostnet_fd_open",
-    "process.hostnet_bind",
-    "process.hostnet_connect",
-    "process.hostnet_listen",
-    "process.hostnet_accept",
-    "process.hostnet_validate",
-    "process.hostnet_recv",
-    "process.hostnet_send",
-    "process.hostnet_local_address",
-    "process.hostnet_peer_address",
-    "process.hostnet_get_option",
-    "process.hostnet_set_option",
-    "process.hostnet_poll",
-    "process.hostnet_tls_connect",
-    "process.posix_poll",
-    "process.fd_description_identity",
-    "process.fd_description_alias_count",
-    "process.fd_preopens",
-    "process.fd_preopen",
-    "process.fd_read",
-    "process.fd_pread",
-    "process.fd_write",
-    "process.fd_pwrite",
-    "process.fd_sync",
-    "process.fd_datasync",
-    "process.fd_readdir",
-    "process.fd_close",
-    "process.fd_closefrom",
-    "process.fd_stat",
-    "process.fd_filestat",
-    "process.fd_chmod",
-    "process.fd_chown",
-    "process.fd_truncate",
-    "process.fd_utimes",
-    "process.fd_set_flags",
-    "process.fd_getfd",
-    "process.fd_setfd",
-    "process.fd_flock",
-    "process.fd_record_lock",
-    "process.fd_record_lock_cancel",
-    "process.fd_dup",
-    "process.fd_dup2",
-    "process.fd_dup_min",
-    "process.fd_move",
-    "process.fd_seek",
-    "process.fd_path",
-    "process.fd_chdir_path",
-    "process.fd_socketpair",
-    "process.pty_open",
-    "process.fd_sendmsg_rights",
-    "process.fd_recvmsg_rights",
-    "process.fd_socket_shutdown",
-    "dns.resolveRawRr",
-];
-
 fn decode_javascript_dgram_operation(request: &HostRpcRequest) -> Result<DgramOperation, VmError> {
     let string =
         |index, label| javascript_sync_rpc_arg_str(&request.args, index, label).map(str::to_owned);
@@ -301,46 +149,11 @@ fn decode_javascript_dns_operation(request: &HostRpcRequest) -> Result<DnsOperat
     }
 }
 
-pub(crate) fn remap_wasm_process_sync_rpc(
-    request: &HostRpcRequest,
-) -> Result<Option<HostRpcRequest>, VmError> {
-    if request.method != "process.wasm_sync_rpc" {
-        return Ok(None);
-    }
-    let method = javascript_sync_rpc_arg_str(&request.args, 0, "WASM process sync RPC method")?;
-    if !ALLOWED_WASM_PROCESS_SYNC_RPCS.contains(&method) {
-        return Err(VmError::InvalidState(format!(
-            "unsupported WASM process sync RPC method {method}"
-        )));
-    }
-    Ok(Some(HostRpcRequest {
-        id: request.id,
-        method: method.to_owned(),
-        args: request.args[1..].to_vec(),
-        raw_bytes_args: request
-            .raw_bytes_args
-            .iter()
-            .filter(|(index, _)| **index > 0 && **index != usize::MAX)
-            .map(|(index, bytes)| (*index - 1, bytes.clone()))
-            .collect(),
-    }))
-}
-
 /// Whether a successful sync RPC can transition a pipe/socket descriptor from
-/// not-readable to readable (including EOF). Wrapped WASM RPCs carry the real
-/// method name as argument zero.
+/// not-readable to readable (including EOF).
 pub(crate) fn javascript_sync_rpc_may_make_fd_readable(request: &HostRpcRequest) -> bool {
-    let method = if request.method == "process.wasm_sync_rpc" {
-        request
-            .args
-            .first()
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-    } else {
-        request.method.as_str()
-    };
     matches!(
-        method,
+        request.method.as_str(),
         "process.fd_write"
             | "process.fd_close"
             | "process.fd_socket_shutdown"
@@ -353,16 +166,10 @@ pub(crate) fn javascript_sync_rpc_may_make_fd_readable(request: &HostRpcRequest)
 /// Whether a successful sync RPC can free capacity in a pipe and therefore
 /// make a parked writer runnable.
 pub(crate) fn javascript_sync_rpc_may_make_fd_writable(request: &HostRpcRequest) -> bool {
-    let method = if request.method == "process.wasm_sync_rpc" {
-        request
-            .args
-            .first()
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-    } else {
-        request.method.as_str()
-    };
-    matches!(method, "process.fd_read" | "__kernel_stdin_read")
+    matches!(
+        request.method.as_str(),
+        "process.fd_read" | "__kernel_stdin_read"
+    )
 }
 
 pub(crate) fn deferred_child_kernel_wait_request(
@@ -378,32 +185,7 @@ pub(crate) fn deferred_child_kernel_wait_request(
     ) {
         return Ok(Some(request.clone()));
     }
-    if request.method != "process.wasm_sync_rpc" {
-        return Ok(None);
-    }
-    let method = request
-        .args
-        .first()
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            VmError::InvalidState(String::from(
-                "WASM process sync RPC method must be a string",
-            ))
-        })?;
-    if method != "process.fd_read" && method != "process.fd_write" {
-        return Ok(None);
-    }
-    Ok(Some(HostRpcRequest {
-        id: request.id,
-        method: method.to_owned(),
-        args: request.args[1..].to_vec(),
-        raw_bytes_args: request
-            .raw_bytes_args
-            .iter()
-            .filter(|(index, _)| **index > 0 && **index != usize::MAX)
-            .map(|(index, bytes)| (*index - 1, bytes.clone()))
-            .collect(),
-    }))
+    Ok(None)
 }
 
 /// Normalize embedded-Node `fs.write*` calls only when they target a kernel
@@ -1734,12 +1516,10 @@ where
         kernel,
         kernel_readiness,
         process,
-        sync_request: original_request,
+        sync_request: request,
         capabilities,
         managed_descriptions,
     } = request;
-    let remapped_request = remap_wasm_process_sync_rpc(original_request)?;
-    let request = remapped_request.as_ref().unwrap_or(original_request);
     if sync_rpc_trace_enabled() {
         record_sync_rpc(request.method.as_str());
     }
@@ -2068,7 +1848,7 @@ where
         | "sqlite.statement.finalize" => {
             service_javascript_sqlite_sync_rpc(kernel, process, request)
         }
-        "process.take_signal" | "process.signal_begin" => {
+        "process.take_signal" => {
             if process.real_interval_timer.take_expiry() {
                 process.kernel_handle.kill(libc::SIGALRM);
             }
@@ -2091,82 +1871,6 @@ where
             process
                 .kernel_handle
                 .end_signal_delivery(token)
-                .map_err(kernel_error)?;
-            Ok(Value::Null)
-        }
-        "process.signal_mask" => {
-            let operation = javascript_sync_rpc_arg_u32(&request.args, 0, "signal-mask operation")?;
-            let signals = request
-                .args
-                .get(1)
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    VmError::host("EINVAL", String::from("signal-mask set must be an array",
-                    ))
-                })?
-                .iter()
-                .map(|value| {
-                    value
-                        .as_i64()
-                        .and_then(|signal| i32::try_from(signal).ok())
-                        .ok_or_else(|| {
-                            VmError::host("EINVAL", String::from("signal-mask entries must be 32-bit integers",
-                            ))
-                        })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let set = SignalSet::from_signals(signals)
-                .map_err(|error| VmError::host(error.code(), error.to_string()))?;
-            let how = match operation {
-                0 => SigmaskHow::Block,
-                1 => SigmaskHow::Unblock,
-                2 => SigmaskHow::SetMask,
-                3 if set.is_empty() => SigmaskHow::Block,
-                _ => {
-                    return Err(VmError::host("EINVAL", format!("invalid signal-mask operation {operation}"
-                    )))
-                }
-            };
-            let previous = process
-                .kernel_handle
-                .sigprocmask(how, set)
-                .map_err(kernel_error)?;
-            Ok(json!({ "signals": previous.signals() }))
-        }
-        "process.signal_mask_scope_begin" => {
-            let signals = request
-                .args
-                .first()
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    VmError::host("EINVAL", String::from("temporary signal mask must be an array",
-                    ))
-                })?
-                .iter()
-                .map(|value| {
-                    value
-                        .as_i64()
-                        .and_then(|signal| i32::try_from(signal).ok())
-                        .ok_or_else(|| {
-                            VmError::host("EINVAL", String::from("temporary signal-mask entries must be 32-bit integers",
-                            ))
-                        })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let mask = SignalSet::from_signals(signals)
-                .map_err(|error| VmError::host(error.code(), error.to_string()))?;
-            let token = process
-                .kernel_handle
-                .begin_temporary_signal_mask(mask)
-                .map_err(kernel_error)?;
-            Ok(Value::from(token))
-        }
-        "process.signal_mask_scope_end" => {
-            let token =
-                javascript_sync_rpc_arg_u64(&request.args, 0, "temporary signal-mask token")?;
-            process
-                .kernel_handle
-                .end_temporary_signal_mask(token)
                 .map_err(kernel_error)?;
             Ok(Value::Null)
         }
@@ -2200,47 +1904,6 @@ where
                 "remainingUs": values.0,
                 "intervalUs": values.1,
             }))
-        }
-        "process.waitpid_transition" => {
-            let selector = javascript_sync_rpc_arg_i32(&request.args, 0, "waitpid selector")?;
-            let options = javascript_sync_rpc_arg_u32(&request.args, 1, "waitpid options")?;
-            if options & !(1 | 2 | 8) != 0 {
-                return Err(VmError::host("EINVAL", format!("invalid waitpid option bits {:#x}",
-                    options & !(1 | 2 | 8)
-                )));
-            }
-            let mut flags = WaitPidFlags::WNOHANG;
-            if options & 2 != 0 {
-                flags |= WaitPidFlags::WUNTRACED;
-            }
-            if options & 8 != 0 {
-                flags |= WaitPidFlags::WCONTINUED;
-            }
-            let transition = kernel
-                .take_nonterminal_wait_event(
-                    EXECUTION_DRIVER_NAME,
-                    process.kernel_pid,
-                    selector,
-                    flags,
-                )
-                .map_err(kernel_error)?;
-            match transition {
-                Some(event) => {
-                    let status = match event.event {
-                        agentos_vm_kernel::kernel::WaitPidEvent::Stopped => {
-                            ((event.status as u32 & 0xff) << 8) | 0x7f
-                        }
-                        agentos_vm_kernel::kernel::WaitPidEvent::Continued => 0xffff,
-                        agentos_vm_kernel::kernel::WaitPidEvent::Exited => {
-                            return Err(VmError::InvalidState(String::from(
-                                "terminal wait event escaped nonterminal query",
-                            )))
-                        }
-                    };
-                    Ok(json!({ "pid": event.pid, "status": status }))
-                }
-                None => Ok(Value::Null),
-            }
         }
         "process.waitpid" => {
             let selector = javascript_sync_rpc_arg_i32(&request.args, 0, "waitpid selector")?;
@@ -2329,34 +1992,6 @@ where
             .open_pipe(EXECUTION_DRIVER_NAME, process.kernel_pid)
             .map(|(read_fd, write_fd)| json!({ "readFd": read_fd, "writeFd": write_fd }))
             .map_err(kernel_error),
-        "process.fd_open" => {
-            let path = javascript_sync_rpc_arg_str(&request.args, 0, "fd_open path")?;
-            let flags = javascript_sync_rpc_arg_u32(&request.args, 1, "fd_open flags")?;
-            let mode = javascript_sync_rpc_arg_u32_optional(&request.args, 2, "fd_open mode")?;
-            let rights_base = javascript_sync_rpc_arg_str(&request.args, 3, "fd_open base rights")?
-                .parse::<u64>()
-                .map_err(|_| VmError::host("EINVAL", "fd_open base rights must be u64"))?;
-            let rights_inheriting = javascript_sync_rpc_arg_str(
-                &request.args,
-                4,
-                "fd_open inheriting rights",
-            )?
-            .parse::<u64>()
-            .map_err(|_| VmError::host("EINVAL", "fd_open inheriting rights must be u64"))?;
-            let path = wasm_process_resolve_at_path(kernel, process.kernel_pid, 0, path)?;
-            kernel
-                .fd_open_with_rights(
-                    EXECUTION_DRIVER_NAME,
-                    process.kernel_pid,
-                    None,
-                    &path,
-                    flags,
-                    mode,
-                    Some((rights_base, rights_inheriting)),
-                )
-                .map(Value::from)
-                .map_err(kernel_error)
-        }
         "process.path_open_at" => {
             let dir_fd = javascript_sync_rpc_arg_u32(&request.args, 0, "path_open_at dir fd")?;
             let path = javascript_sync_rpc_arg_str(&request.args, 1, "path_open_at path")?;
@@ -2658,24 +2293,6 @@ where
                 .map(|()| Value::Null)
                 .map_err(kernel_error)
         }
-        "process.fd_preopens" => kernel
-            .initialize_wasi_preopens(EXECUTION_DRIVER_NAME, process.kernel_pid)
-            .map(|preopens| {
-                Value::Array(
-                    preopens
-                        .into_iter()
-                        .map(|preopen| {
-                            json!({
-                                "fd": preopen.fd,
-                                "guestPath": preopen.guest_path,
-                                "rightsBase": preopen.rights_base,
-                                "rightsInheriting": preopen.rights_inheriting,
-                            })
-                        })
-                        .collect(),
-                )
-            })
-            .map_err(kernel_error),
         "process.fd_preopen" => {
             let fd = javascript_sync_rpc_arg_u32(&request.args, 0, "fd_preopen fd")?;
             kernel
@@ -2769,41 +2386,6 @@ where
                 .map(|(fd, description_id)| {
                     json!({ "fd": fd, "descriptionId": description_id.to_string() })
                 })
-                .map_err(kernel_error)
-        }
-        "process.fd_description_identity" => {
-            let fd = javascript_sync_rpc_arg_u32(
-                &request.args,
-                0,
-                "fd description identity fd",
-            )?;
-            kernel
-                .fd_description_identity(EXECUTION_DRIVER_NAME, process.kernel_pid, fd)
-                .map(|(description_id, aliases)| {
-                    json!({
-                        "descriptionId": description_id.to_string(),
-                        "aliases": aliases,
-                    })
-                })
-                .map_err(kernel_error)
-        }
-        "process.fd_description_alias_count" => {
-            let description_id = javascript_sync_rpc_arg_str(
-                &request.args,
-                0,
-                "fd description id",
-            )?
-            .parse::<u64>()
-            .map_err(|_| {
-                VmError::host("EINVAL", "fd description id must be a u64 decimal string")
-            })?;
-            kernel
-                .fd_description_alias_count(
-                    EXECUTION_DRIVER_NAME,
-                    process.kernel_pid,
-                    description_id,
-                )
-                .map(Value::from)
                 .map_err(kernel_error)
         }
         "process.fd_read" => {
@@ -3243,27 +2825,6 @@ where
                     whence,
                 )
                 .map(|next| Value::String(next.to_string()))
-                .map_err(kernel_error)
-        }
-        "process.fd_path" => {
-            let fd = javascript_sync_rpc_arg_u32(&request.args, 0, "fd_path fd")?;
-            kernel
-                .fd_path(EXECUTION_DRIVER_NAME, process.kernel_pid, fd)
-                .map(Value::String)
-                .map_err(kernel_error)
-        }
-        "process.fd_chdir_path" => {
-            let fd = javascript_sync_rpc_arg_u32(&request.args, 0, "fchdir fd")?;
-            let stat = kernel
-                .fd_stat(EXECUTION_DRIVER_NAME, process.kernel_pid, fd)
-                .map_err(kernel_error)?;
-            if stat.filetype != agentos_vm_kernel::fd_table::FILETYPE_DIRECTORY {
-                return Err(VmError::host("ENOTDIR", format!("file descriptor {fd} is not a directory"
-                )));
-            }
-            kernel
-                .fd_path(EXECUTION_DRIVER_NAME, process.kernel_pid, fd)
-                .map(Value::String)
                 .map_err(kernel_error)
         }
         "process.fd_socketpair" => {
@@ -6580,7 +6141,7 @@ mod error_code_tests {
 }
 
 #[cfg(test)]
-mod wasm_sync_rpc_tests {
+mod sync_rpc_request_tests {
     use super::{
         deferred_child_kernel_wait_request, javascript_sync_rpc_request_bytes_arg, HostRpcRequest,
     };
@@ -6588,7 +6149,7 @@ mod wasm_sync_rpc_tests {
     use std::collections::HashMap;
 
     #[test]
-    fn wrapped_wasm_fd_read_is_normalized_for_descendant_deferral() {
+    fn removed_wasm_wrapper_method_is_not_normalized_for_descendant_deferral() {
         let request = HostRpcRequest {
             id: 41,
             method: String::from("process.wasm_sync_rpc"),
@@ -6596,12 +6157,12 @@ mod wasm_sync_rpc_tests {
             raw_bytes_args: HashMap::new(),
         };
 
-        let normalized = deferred_child_kernel_wait_request(&request)
-            .expect("normalize wrapped request")
-            .expect("wrapped fd_read must use descendant wait path");
-        assert_eq!(normalized.id, request.id);
-        assert_eq!(normalized.method, "process.fd_read");
-        assert_eq!(normalized.args, request.args[1..]);
+        assert!(
+            deferred_child_kernel_wait_request(&request)
+                .expect("classify request")
+                .is_none(),
+            "the removed WASM wrapper must not unwrap into a kernel wait"
+        );
     }
 
     #[test]

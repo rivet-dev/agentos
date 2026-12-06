@@ -2,9 +2,6 @@ use super::*;
 use agentos_vm_kernel::kernel::{WaitPidEvent, WaitPidFlags};
 use agentos_vm_kernel::process_runtime::ProcessExit;
 use agentos_vm_kernel::process_table::{ProcessResourceLimit, ProcessResourceLimitKind};
-use agentos_vm_kernel::resource_accounting::{
-    DEFAULT_MAX_PROCESS_ARGV_BYTES, DEFAULT_MAX_PROCESS_ENV_BYTES,
-};
 
 pub(super) struct ProcessCapability;
 
@@ -25,7 +22,6 @@ impl SidecarHostCapability<ProcessOperation> for ProcessCapability {
                 | ProcessOperation::SetProcessGroup { .. }
                 | ProcessOperation::Kill { .. }
                 | ProcessOperation::Wait { .. }
-                | ProcessOperation::WaitTransition { .. }
         )
     }
 
@@ -154,29 +150,6 @@ impl SidecarHostCapability<ProcessOperation> for ProcessCapability {
                 process.close_executable_image(handle)?;
                 Value::Null
             }
-            ProcessOperation::GetImage { max_reply_bytes } => {
-                let image = bounded_committed_process_image(
-                    kernel,
-                    process.kernel_pid,
-                    max_reply_bytes.get(),
-                )?;
-                json!({
-                    "argv": image
-                        .argv
-                        .into_vec()
-                        .into_iter()
-                        .map(BoundedString::into_string)
-                        .collect::<Vec<_>>(),
-                    "env": image
-                        .env
-                        .into_vec()
-                        .into_iter()
-                        .map(|(key, value)| {
-                            vec![key.into_string(), value.into_string()]
-                        })
-                        .collect::<Vec<_>>(),
-                })
-            }
             ProcessOperation::GetPid => json!(kernel
                 .getpid(EXECUTION_DRIVER_NAME, process.kernel_pid)
                 .map_err(kernel_host_error)?),
@@ -217,33 +190,6 @@ impl SidecarHostCapability<ProcessOperation> for ProcessCapability {
                     ));
                 }
                 probe_process_wait(kernel, process.kernel_pid, target, options)?
-            }
-            ProcessOperation::WaitTransition { target, options } => {
-                let selector = wait_selector(kernel, process.kernel_pid, target)?;
-                match kernel
-                    .take_nonterminal_wait_event(
-                        EXECUTION_DRIVER_NAME,
-                        process.kernel_pid,
-                        selector,
-                        wait_flags(options),
-                    )
-                    .map_err(kernel_host_error)?
-                {
-                    Some(event) => {
-                        let status = match event.event {
-                            WaitPidEvent::Stopped => ((event.status as u32 & 0xff) << 8) | 0x7f,
-                            WaitPidEvent::Continued => 0xffff,
-                            WaitPidEvent::Exited => {
-                                return Err(HostServiceError::new(
-                                    "EIO",
-                                    "terminal wait event escaped nonterminal query",
-                                ));
-                            }
-                        };
-                        json!({ "pid": event.pid, "status": status })
-                    }
-                    None => Value::Null,
-                }
             }
             ProcessOperation::Umask { new_mask } => json!(kernel
                 .umask(EXECUTION_DRIVER_NAME, process.kernel_pid, new_mask)
@@ -290,60 +236,6 @@ impl SidecarHostCapability<ProcessOperation> for ProcessCapability {
         };
         Ok(HostCallReply::Json(value))
     }
-}
-
-fn bounded_committed_process_image(
-    kernel: &SidecarKernel,
-    pid: u32,
-    max_reply_bytes: usize,
-) -> Result<CommittedProcessImage, HostServiceError> {
-    #[derive(serde::Serialize)]
-    struct Reply<'a> {
-        argv: &'a [String],
-        env: &'a [(String, String)],
-    }
-
-    let reply_limit = PayloadLimit::new("limits.reactor.maxBridgeResponseBytes", max_reply_bytes)?;
-    let limits = kernel.resource_limits();
-    let argv_maximum = limits
-        .max_process_argv_bytes
-        .unwrap_or(DEFAULT_MAX_PROCESS_ARGV_BYTES)
-        .max(1);
-    let env_maximum = limits
-        .max_process_env_bytes
-        .unwrap_or(DEFAULT_MAX_PROCESS_ENV_BYTES)
-        .max(1);
-    let image = kernel
-        .process_image(EXECUTION_DRIVER_NAME, pid)
-        .map_err(kernel_host_error)?;
-    // Count the exact wire JSON with a bounded streaming writer before
-    // constructing a serde_json::Value. This remains safe when a trusted VM
-    // raises the kernel argv/env limits above the bridge response limit.
-    reply_limit.admit_json(&Reply {
-        argv: &image.argv,
-        env: &image.env,
-    })?;
-    let argv_limit = PayloadLimit::new("limits.resources.maxProcessArgvBytes", argv_maximum)?;
-    let env_limit = PayloadLimit::new("limits.resources.maxProcessEnvBytes", env_maximum)?;
-    let argv = image
-        .argv
-        .into_iter()
-        .map(|value| BoundedString::try_new(value, &argv_limit))
-        .collect::<Result<Vec<_>, _>>()?;
-    let env = image
-        .env
-        .into_iter()
-        .map(|(key, value)| {
-            Ok((
-                BoundedString::try_new(key, &env_limit)?,
-                BoundedString::try_new(value, &env_limit)?,
-            ))
-        })
-        .collect::<Result<Vec<_>, HostServiceError>>()?;
-    Ok(CommittedProcessImage {
-        argv: BoundedVec::try_new(argv, &argv_limit)?,
-        env: BoundedVec::try_new(env, &env_limit)?,
-    })
 }
 
 pub(super) fn probe_process_wait(

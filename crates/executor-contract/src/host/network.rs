@@ -98,13 +98,6 @@ pub enum SocketOptionValue {
     Linger { enabled: bool, seconds: u32 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PollInterest {
-    pub fd: u32,
-    pub readable: bool,
-    pub writable: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpHeader {
     pub name: BoundedString,
@@ -326,10 +319,6 @@ pub enum NetworkOperation {
         fd: u32,
         name: SocketOptionName,
         value: SocketOptionValue,
-    },
-    Poll {
-        interests: BoundedVec<PollInterest>,
-        deadline_ms: Option<u64>,
     },
     KernelPoll {
         interests: BoundedVec<KernelPollInterest>,

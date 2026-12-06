@@ -49,10 +49,6 @@ pub enum SignalOperation {
         set: SignalSetValue,
     },
     Pending,
-    BeginDelivery,
-    BeginDeliveryForThread {
-        thread_id: u32,
-    },
     TakePublishedDelivery,
     TakePublishedDeliveryForThread {
         thread_id: u32,
@@ -61,20 +57,6 @@ pub enum SignalOperation {
         token: u64,
     },
     EndDeliveryForThread {
-        thread_id: u32,
-        token: u64,
-    },
-    BeginTemporaryMask {
-        mask: SignalSetValue,
-    },
-    EndTemporaryMask {
-        token: u64,
-    },
-    BeginTemporaryMaskForThread {
-        thread_id: u32,
-        mask: SignalSetValue,
-    },
-    EndTemporaryMaskForThread {
         thread_id: u32,
         token: u64,
     },

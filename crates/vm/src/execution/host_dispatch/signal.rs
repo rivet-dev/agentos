@@ -12,16 +12,10 @@ impl SidecarHostCapability<SignalOperation> for SignalCapability {
                 | SignalOperation::SetAction { .. }
                 | SignalOperation::UpdateMask { .. }
                 | SignalOperation::UpdateMaskForThread { .. }
-                | SignalOperation::BeginDelivery
-                | SignalOperation::BeginDeliveryForThread { .. }
                 | SignalOperation::TakePublishedDelivery
                 | SignalOperation::TakePublishedDeliveryForThread { .. }
                 | SignalOperation::EndDelivery { .. }
                 | SignalOperation::EndDeliveryForThread { .. }
-                | SignalOperation::BeginTemporaryMask { .. }
-                | SignalOperation::EndTemporaryMask { .. }
-                | SignalOperation::BeginTemporaryMaskForThread { .. }
-                | SignalOperation::EndTemporaryMaskForThread { .. }
         )
     }
 
@@ -61,30 +55,6 @@ impl SidecarHostCapability<SignalOperation> for SignalCapability {
                     .signal_action(signal, Some(kernel_signal_action(action)?))
                     .map_err(kernel_host_error)?;
                 Value::Null
-            }
-            SignalOperation::BeginDelivery => {
-                materialize_real_timer_signal(process);
-                process
-                    .kernel_handle
-                    .begin_signal_delivery()
-                    .map_err(kernel_host_error)?
-                    .map(|delivery| {
-                        json!({
-                            "signal": delivery.signal,
-                            "token": delivery.token,
-                            "flags": delivery.action.flags,
-                        })
-                    })
-                    .unwrap_or(Value::Null)
-            }
-            SignalOperation::BeginDeliveryForThread { thread_id } => {
-                materialize_real_timer_signal(process);
-                process
-                    .kernel_handle
-                    .begin_signal_delivery_for_thread(thread_id)
-                    .map_err(kernel_host_error)?
-                    .map(signal_delivery_value)
-                    .unwrap_or(Value::Null)
             }
             SignalOperation::TakePublishedDelivery => {
                 materialize_real_timer_signal(process);
@@ -182,47 +152,10 @@ impl SidecarHostCapability<SignalOperation> for SignalCapability {
                     .map_err(kernel_host_error)?
                     .signals(),
             }),
-            SignalOperation::BeginTemporaryMask { mask } => {
-                let token = process
-                    .kernel_handle
-                    .begin_temporary_signal_mask(kernel_signal_set(mask)?)
-                    .map_err(kernel_host_error)?;
-                json!(token)
-            }
-            SignalOperation::EndTemporaryMask { token } => {
-                process
-                    .kernel_handle
-                    .end_temporary_signal_mask(token)
-                    .map_err(kernel_host_error)?;
-                Value::Null
-            }
-            SignalOperation::BeginTemporaryMaskForThread { thread_id, mask } => {
-                let token = process
-                    .kernel_handle
-                    .begin_temporary_signal_mask_for_thread(thread_id, kernel_signal_set(mask)?)
-                    .map_err(kernel_host_error)?;
-                json!(token)
-            }
-            SignalOperation::EndTemporaryMaskForThread { thread_id, token } => {
-                process
-                    .kernel_handle
-                    .end_temporary_signal_mask_for_thread(thread_id, token)
-                    .map_err(kernel_host_error)?;
-                Value::Null
-            }
             other => return Err(unsupported("signal", other)),
         };
         Ok(HostCallReply::Json(value))
     }
-}
-
-fn signal_delivery_value(delivery: agentos_vm_kernel::process_table::SignalDelivery) -> Value {
-    json!({
-        "signal": delivery.signal,
-        "token": delivery.token,
-        "flags": delivery.action.flags,
-        "threadId": delivery.thread_id,
-    })
 }
 
 pub(super) fn materialize_real_timer_signal(process: &ActiveProcess) {

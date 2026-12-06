@@ -746,13 +746,6 @@ pub(super) fn decode(
         }
         "process.fd_pipe" => FilesystemOperation::Pipe,
         "process.fd_snapshot" => FilesystemOperation::Snapshot,
-        "process.fd_bootstrap" => FilesystemOperation::BootstrapDescriptors,
-        "process.fd_open" => FilesystemOperation::OpenAt {
-            dir_fd: NODE_CWD_FD,
-            path: path(0, "fd_open path")?,
-            options: open_spec(request, 1, 2, 3, 4)?,
-        },
-        "process.fd_preopens" => FilesystemOperation::Preopens,
         "process.fd_preopen" => FilesystemOperation::Preopen {
             fd: javascript_sync_rpc_arg_u32(&request.args, 0, "fd_preopen fd")?,
         },
@@ -992,14 +985,6 @@ pub(super) fn decode(
                 whence,
             }
         }
-        "process.fd_chdir_path" => FilesystemOperation::DescriptorPath {
-            fd: javascript_sync_rpc_arg_u32(&request.args, 0, "fchdir fd")?,
-            require_directory: true,
-        },
-        "process.fd_path" => FilesystemOperation::DescriptorPath {
-            fd: javascript_sync_rpc_arg_u32(&request.args, 0, "fd_path fd")?,
-            require_directory: false,
-        },
         method if method.starts_with("process.path_") => decode_path_operation(request, &path)?,
         _ => return Ok(None),
     };
@@ -1196,7 +1181,6 @@ impl SidecarHostCapability<FilesystemOperation> for FilesystemCapability {
                 | FilesystemOperation::BootstrapDescriptors
                 | FilesystemOperation::CanonicalPreopens
                 | FilesystemOperation::Preopen { .. }
-                | FilesystemOperation::Preopens
                 | FilesystemOperation::Close { .. }
                 | FilesystemOperation::CloseFrom { .. }
                 | FilesystemOperation::Renumber { .. }
@@ -1395,12 +1379,6 @@ impl SidecarHostCapability<FilesystemOperation> for FilesystemCapability {
                 .map_err(kernel_host_error)?
                 .map(preopen_value)
                 .unwrap_or(Value::Null),
-            FilesystemOperation::Preopens => {
-                let preopens = kernel
-                    .initialize_wasi_preopens(EXECUTION_DRIVER_NAME, pid)
-                    .map_err(kernel_host_error)?;
-                Value::Array(preopens.into_iter().map(preopen_value).collect())
-            }
             FilesystemOperation::CanonicalPreopens => {
                 let preopens = kernel
                     .initialize_canonical_wasi_preopens(EXECUTION_DRIVER_NAME, pid)
@@ -2611,7 +2589,6 @@ mod tests {
             );
         }
         for operation in [
-            HostOperation::Filesystem(FilesystemOperation::Preopens),
             HostOperation::Filesystem(FilesystemOperation::BootstrapDescriptors),
             HostOperation::Filesystem(FilesystemOperation::Preopen { fd: 3 }),
             HostOperation::Filesystem(FilesystemOperation::Move {
@@ -2628,7 +2605,6 @@ mod tests {
                 how: SignalMaskHow::Block,
                 set: SignalSetValue(0),
             }),
-            HostOperation::Signal(SignalOperation::BeginDelivery),
         ] {
             super::authorize_host_operation(&isolated_kernel, isolated_pid, &operation)
                 .expect("Preview1/internal operation remains available");
@@ -3078,14 +3054,12 @@ mod tests {
             "fs.remountSync" => vec![json!("/"), json!("rw")],
             "fs.renameAt2Sync" => vec![json!("/a"), json!("/b"), json!(0)],
             "fs.statSync" | "fs.statfsSync" => vec![json!("/")],
-            "process.fd_chdir_path"
-            | "process.fd_close"
+            "process.fd_close"
             | "process.fd_closefrom"
             | "process.fd_dup"
             | "process.fd_filestat"
             | "process.fd_getfd"
             | "process.fd_move"
-            | "process.fd_path"
             | "process.fd_preopen"
             | "process.fd_stat" => vec![json!(3)],
             "process.fd_dup_min" => vec![json!(3), json!(4)],
@@ -3096,11 +3070,7 @@ mod tests {
             | "process.fd_setfd" => vec![json!(3), json!(0)],
             "process.fd_chown" => vec![json!(3), json!(1), json!(1)],
             "process.fd_datasync" | "process.fd_sync" => vec![json!(3)],
-            "process.fd_open" => vec![json!("/x"), json!(0), Value::Null, json!("0"), json!("0")],
-            "process.fd_bootstrap"
-            | "process.fd_pipe"
-            | "process.fd_preopens"
-            | "process.fd_record_lock_cancel" => vec![],
+            "process.fd_pipe" | "process.fd_record_lock_cancel" => vec![],
             "process.fd_pread" => vec![json!(3), json!(1), json!("0")],
             "process.fd_pwrite" => vec![json!(3), json!("x"), json!("0")],
             "process.fd_read" => vec![json!(3), json!(1), json!(0)],
@@ -3742,7 +3712,6 @@ mod tests {
             "fs.setxattrSync",
             "fs.truncateForProcessSync",
             "fs.zeroRangeSync",
-            "process.fd_bootstrap",
             "process.fd_chmod",
             "process.fd_chown",
             "process.fd_close",
@@ -3753,10 +3722,8 @@ mod tests {
             "process.fd_dup_min",
             "process.fd_flock",
             "process.fd_move",
-            "process.fd_open",
             "process.fd_pipe",
             "process.fd_preopen",
-            "process.fd_preopens",
             "process.fd_pwrite",
             "process.fd_read",
             "process.fd_pread",

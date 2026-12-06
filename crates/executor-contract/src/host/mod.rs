@@ -576,7 +576,7 @@ mod tests {
         let result_limit = PayloadLimit::new("maxResultBytes", 4).expect("result limit");
         let bounded_count = || BoundedUsize::try_new(1, &result_limit).unwrap();
         let operations = [
-            HostOperation::Filesystem(FilesystemOperation::Preopens),
+            HostOperation::Filesystem(FilesystemOperation::Preopen { fd: 3 }),
             HostOperation::Network(NetworkOperation::LocalAddress { fd: 3 }),
             HostOperation::Process(ProcessOperation::GetPid),
             HostOperation::Terminal(TerminalOperation::IsTerminal { fd: 0 }),
