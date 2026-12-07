@@ -242,6 +242,65 @@ async fn chunked_s3_reopens_metadata_and_cleans_truncated_chunks() {
         .any(|key| { key == &format!("test-bucket/chunked/blocks/{}", stale_key.0) }));
 }
 
+/// chunked_s3: SQLite metadata plus S3 blocks, as the plugin builds it.
+#[tokio::test]
+async fn chunked_s3_links_unnamed_files_durably() {
+    let server = MockS3Server::start();
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("metadata.sqlite");
+    let options = ChunkedFsOptions {
+        inline_threshold: 4,
+        chunk_size: 8,
+        ..ChunkedFsOptions::default()
+    };
+    let content: Vec<u8> = (0..40_u8).collect();
+    let xattrs = BTreeMap::new();
+    let image = agentos_vfs_core::engine::UnnamedFileImage {
+        mode: 0o600,
+        uid: 0,
+        gid: 0,
+        atime: agentos_vfs_core::engine::Timespec { sec: 10, nsec: 0 },
+        mtime: agentos_vfs_core::engine::Timespec { sec: 20, nsec: 0 },
+        birthtime: agentos_vfs_core::engine::Timespec { sec: 10, nsec: 0 },
+        data: &content,
+        xattrs: &xattrs,
+    };
+    let blocks = |client| {
+        S3BlockStore::with_options(
+            client,
+            "test-bucket",
+            S3BlockStoreOptions {
+                prefix: "chunked/blocks/".to_string(),
+            },
+        )
+    };
+
+    let ino = {
+        let fs = ChunkedFs::with_options(
+            agentos_vfs_storage::SqliteMetadataStore::open(&db).unwrap(),
+            blocks(s3_client(server.base_url()).await),
+            options.clone(),
+        );
+        let ino = fs.reserve_unnamed_inode("/").await.unwrap();
+        assert!(fs.read_dir("/").await.unwrap().is_empty());
+        fs.link_unnamed_inode(ino, "/linked", image).await.unwrap();
+        ino
+    };
+    assert!(server
+        .object_keys()
+        .iter()
+        .any(|key| key.starts_with("test-bucket/chunked/blocks/")));
+
+    let fs = ChunkedFs::with_options(
+        agentos_vfs_storage::SqliteMetadataStore::open(&db).unwrap(),
+        blocks(s3_client(server.base_url()).await),
+        options,
+    );
+    let stat = fs.stat("/linked").await.unwrap();
+    assert_eq!((stat.ino, stat.nlink, stat.mtime.sec), (ino, 1, 20));
+    assert_eq!(fs.read_file("/linked").await.unwrap(), content);
+}
+
 async fn s3_client(endpoint: &str) -> Client {
     let shared_config = aws_config::defaults(BehaviorVersion::latest())
         .region(aws_sdk_s3::config::Region::new("us-east-1"))

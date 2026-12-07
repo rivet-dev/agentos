@@ -3311,6 +3311,33 @@ impl<F: VirtualFileSystem + 'static> KernelVm<F> {
         self.link(old_path, new_path)
     }
 
+    /// `linkat(..., AT_SYMLINK_FOLLOW)`. As on Linux, the caller's own
+    /// `/proc/<pid>/fd/N` link names the open file description rather than
+    /// its display path, so an `O_TMPFILE` file links exactly as it does with
+    /// `AT_EMPTY_PATH`.
+    pub fn link_following_for_process(
+        &mut self,
+        requester_driver: &str,
+        pid: u32,
+        old_path: &str,
+        new_path: &str,
+    ) -> KernelResult<()> {
+        self.assert_driver_owns(requester_driver, pid)?;
+        if is_proc_path(old_path) {
+            if let Some(ProcNode::PidFdLink {
+                pid: target_pid,
+                fd,
+            }) = self.resolve_proc_node(old_path, Some(pid))?
+            {
+                if target_pid == pid {
+                    return self.fd_link_tmpfile_for_process(requester_driver, pid, fd, new_path);
+                }
+            }
+        }
+        let old_path = self.realpath_for_process(requester_driver, pid, old_path)?;
+        self.link_for_process(requester_driver, pid, &old_path, new_path)
+    }
+
     pub fn chown(&mut self, path: &str, uid: u32, gid: u32) -> KernelResult<()> {
         self.assert_not_terminated()?;
         self.reject_read_only_resolved_write_path(path)?;
@@ -14464,13 +14491,83 @@ mod tests {
         );
     }
 
+    /// A writable filesystem that, like host directories and JavaScript
+    /// drivers, keeps the trait's `EOPNOTSUPP` for unnamed files.
+    struct WithoutUnnamedFiles(MemoryFileSystem);
+
+    impl VirtualFileSystem for WithoutUnnamedFiles {
+        fn read_file(&mut self, path: &str) -> VfsResult<Vec<u8>> {
+            self.0.read_file(path)
+        }
+        fn read_dir(&mut self, path: &str) -> VfsResult<Vec<String>> {
+            self.0.read_dir(path)
+        }
+        fn read_dir_with_types(&mut self, path: &str) -> VfsResult<Vec<VirtualDirEntry>> {
+            self.0.read_dir_with_types(path)
+        }
+        fn write_file(&mut self, path: &str, content: impl Into<Vec<u8>>) -> VfsResult<()> {
+            self.0.write_file(path, content)
+        }
+        fn create_dir(&mut self, path: &str) -> VfsResult<()> {
+            self.0.create_dir(path)
+        }
+        fn mkdir(&mut self, path: &str, recursive: bool) -> VfsResult<()> {
+            self.0.mkdir(path, recursive)
+        }
+        fn exists(&self, path: &str) -> bool {
+            self.0.exists(path)
+        }
+        fn stat(&mut self, path: &str) -> VfsResult<VirtualStat> {
+            self.0.stat(path)
+        }
+        fn remove_file(&mut self, path: &str) -> VfsResult<()> {
+            self.0.remove_file(path)
+        }
+        fn remove_dir(&mut self, path: &str) -> VfsResult<()> {
+            self.0.remove_dir(path)
+        }
+        fn rename(&mut self, old_path: &str, new_path: &str) -> VfsResult<()> {
+            self.0.rename(old_path, new_path)
+        }
+        fn realpath(&self, path: &str) -> VfsResult<String> {
+            self.0.realpath(path)
+        }
+        fn symlink(&mut self, target: &str, link_path: &str) -> VfsResult<()> {
+            self.0.symlink(target, link_path)
+        }
+        fn read_link(&self, path: &str) -> VfsResult<String> {
+            self.0.read_link(path)
+        }
+        fn lstat(&self, path: &str) -> VfsResult<VirtualStat> {
+            self.0.lstat(path)
+        }
+        fn link(&mut self, old_path: &str, new_path: &str) -> VfsResult<()> {
+            self.0.link(old_path, new_path)
+        }
+        fn chmod(&mut self, path: &str, mode: u32) -> VfsResult<()> {
+            self.0.chmod(path, mode)
+        }
+        fn chown(&mut self, path: &str, uid: u32, gid: u32) -> VfsResult<()> {
+            self.0.chown(path, uid, gid)
+        }
+        fn utimes(&mut self, path: &str, atime_ms: u64, mtime_ms: u64) -> VfsResult<()> {
+            self.0.utimes(path, atime_ms, mtime_ms)
+        }
+        fn truncate(&mut self, path: &str, length: u64) -> VfsResult<()> {
+            self.0.truncate(path, length)
+        }
+        fn pread(&mut self, path: &str, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
+            self.0.pread(path, offset, length)
+        }
+    }
+
     #[test]
     fn unsupported_writable_mount_keeps_ordinary_temporary_files_available() {
         let mut mounts = MountTable::new(MemoryFileSystem::new());
         mounts
             .mount(
                 "/custom",
-                MemoryFileSystem::new(),
+                WithoutUnnamedFiles(MemoryFileSystem::new()),
                 MountOptions::new("custom"),
             )
             .unwrap();
@@ -14494,7 +14591,7 @@ mod tests {
         assert_eq!(
             kernel
                 .fd_open_tmpfile("wasm", pid, "/custom", O_RDWR, 0o600, true)
-                .expect_err("custom mount does not support detached inode accounting")
+                .expect_err("custom mount does not support unnamed files")
                 .code(),
             "EOPNOTSUPP"
         );

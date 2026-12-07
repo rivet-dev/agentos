@@ -2806,15 +2806,16 @@ impl VirtualFileSystem for MountTable {
         &mut self,
         directory: &str,
     ) -> VfsResult<(ReservedUnnamedInode, VirtualStat)> {
-        let (index, relative) = self.resolve_writable_index(directory)?;
-        let mount = &mut self.mounts[index];
-        if mount.path != "/" || mount.max_bytes.is_some() || mount.max_inodes.is_some() {
-            return Err(VfsError::new(
-                "EOPNOTSUPP",
-                format!("unnamed files are unsupported for mount path '{directory}'"),
-            ));
-        }
-        mount.filesystem.reserve_unnamed_inode(&relative)
+        // O_TMPFILE names the directory itself, so the final component is
+        // followed and the file belongs to the mount that owns the directory.
+        let (index, relative) = self.resolve_content_index(directory)?;
+        self.ensure_writable(index, directory)?;
+        // As on Linux, an unnamed inode consumes an inode immediately; its
+        // bytes are charged to the mount when it is linked.
+        self.check_inode_growth(index, 1)?;
+        self.mounts[index]
+            .filesystem
+            .reserve_unnamed_inode(&relative)
     }
 
     fn link_unnamed_inode(
@@ -2826,16 +2827,23 @@ impl VirtualFileSystem for MountTable {
         xattrs: &mut BTreeMap<String, Vec<u8>>,
     ) -> VfsResult<()> {
         let (index, relative) = self.resolve_writable_index(destination)?;
+        self.check_file_growth(index, &relative, data.len() as u64, false)?;
         let mount = &mut self.mounts[index];
-        if mount.path != "/" || mount.max_bytes.is_some() || mount.max_inodes.is_some() {
-            return Err(VfsError::new(
-                "EXDEV",
-                "unnamed inode destination is on another mount",
-            ));
-        }
         mount
             .filesystem
-            .link_unnamed_inode(identity, stat, &relative, data, xattrs)?;
+            .link_unnamed_inode(identity, stat, &relative, data, xattrs)
+            .map_err(|error| {
+                // The inode was reserved on a filesystem that supports unnamed
+                // files, so a destination that does not is another mount.
+                if error.code() == "EOPNOTSUPP" {
+                    VfsError::new(
+                        "EXDEV",
+                        format!("unnamed inode destination is on another mount: {destination}"),
+                    )
+                } else {
+                    error
+                }
+            })?;
         mount.cached_usage = None;
         self.advance_mutation_generation();
         Ok(())

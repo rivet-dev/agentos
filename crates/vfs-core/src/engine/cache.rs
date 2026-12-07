@@ -175,6 +175,21 @@ impl<M: MetadataStore> MetadataStore for CachedMetadataStore<M> {
         result
     }
 
+    async fn reserve_ino(&self) -> VfsResult<u64> {
+        self.inner.reserve_ino().await
+    }
+
+    async fn create_reserved(
+        &self,
+        parent: u64,
+        name: &str,
+        meta: InodeMeta,
+    ) -> VfsResult<InodeMeta> {
+        let result = self.inner.create_reserved(parent, name, meta).await;
+        self.clear_after_mutation();
+        result
+    }
+
     async fn remove(&self, parent: u64, name: &str) -> VfsResult<Vec<BlockKey>> {
         let result = self.inner.remove(parent, name).await;
         self.clear_after_mutation();

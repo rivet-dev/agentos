@@ -598,3 +598,184 @@ fn chunked_local_mount_table_preserves_sparse_pwrite_allocation() {
     assert_eq!(stat.size, 1_650 * 1024);
     assert_eq!(stat.blocks, 100);
 }
+
+fn unnamed_image<'a>(
+    data: &'a [u8],
+    xattrs: &'a std::collections::BTreeMap<String, Vec<u8>>,
+) -> agentos_vfs_core::engine::UnnamedFileImage<'a> {
+    agentos_vfs_core::engine::UnnamedFileImage {
+        mode: 0o640,
+        uid: 1000,
+        gid: 2000,
+        atime: agentos_vfs_core::engine::Timespec {
+            sec: 1_700_000_000,
+            nsec: 5,
+        },
+        mtime: agentos_vfs_core::engine::Timespec {
+            sec: 1_700_000_100,
+            nsec: 7,
+        },
+        birthtime: agentos_vfs_core::engine::Timespec {
+            sec: 1_700_000_000,
+            nsec: 0,
+        },
+        data,
+        xattrs,
+    }
+}
+
+/// chunked_local: SQLite metadata plus file blocks, as the plugin builds it.
+#[tokio::test]
+async fn chunked_local_links_unnamed_files_durably() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("metadata.sqlite");
+    let block_root = temp.path().join("blocks");
+    let options = ChunkedFsOptions {
+        inline_threshold: 16,
+        chunk_size: 32,
+        ..ChunkedFsOptions::default()
+    };
+    let chunked: Vec<u8> = (0..100_u8).collect();
+    let xattrs = std::collections::BTreeMap::from([(String::from("user.k"), b"v".to_vec())]);
+    let (inline_ino, chunked_ino) = {
+        let fs = ChunkedFs::with_options(
+            SqliteMetadataStore::open(&db).unwrap(),
+            FileBlockStore::new(&block_root).unwrap(),
+            options.clone(),
+        );
+        fs.mkdir("/dir", false).await.unwrap();
+        fs.write_file("/dir/occupied", b"old").await.unwrap();
+        assert_eq!(
+            fs.reserve_unnamed_inode("/dir/occupied")
+                .await
+                .unwrap_err()
+                .code(),
+            "ENOTDIR"
+        );
+
+        let inline_ino = fs.reserve_unnamed_inode("/dir").await.unwrap();
+        let chunked_ino = fs.reserve_unnamed_inode("/dir").await.unwrap();
+        assert_ne!(inline_ino, chunked_ino);
+        assert_eq!(fs.read_dir("/dir").await.unwrap(), vec!["occupied"]);
+
+        let error = fs
+            .link_unnamed_inode(
+                chunked_ino,
+                "/dir/occupied",
+                unnamed_image(&chunked, &xattrs),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "EEXIST");
+        assert_eq!(fs.read_file("/dir/occupied").await.unwrap(), b"old");
+
+        fs.link_unnamed_inode(inline_ino, "/dir/inline", unnamed_image(b"small", &xattrs))
+            .await
+            .unwrap();
+        fs.link_unnamed_inode(
+            chunked_ino,
+            "/dir/chunked",
+            unnamed_image(&chunked, &xattrs),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fs.link_unnamed_inode(chunked_ino, "/dir/again", unnamed_image(&chunked, &xattrs))
+                .await
+                .unwrap_err()
+                .code(),
+            "ESTALE"
+        );
+        (inline_ino, chunked_ino)
+    };
+
+    let fs = ChunkedFs::with_options(
+        SqliteMetadataStore::open(&db).unwrap(),
+        FileBlockStore::new(&block_root).unwrap(),
+        options,
+    );
+    for (path, ino, content) in [
+        ("/dir/inline", inline_ino, b"small".to_vec()),
+        ("/dir/chunked", chunked_ino, chunked.clone()),
+    ] {
+        let stat = fs.stat(path).await.unwrap();
+        assert_eq!(stat.ino, ino);
+        assert_eq!(stat.nlink, 1);
+        assert_eq!(stat.mode & 0o7777, 0o640);
+        assert_eq!((stat.uid, stat.gid), (1000, 2000));
+        assert_eq!(stat.mtime.sec, 1_700_000_100);
+        assert_eq!(stat.mtime.nsec, 7);
+        assert_eq!(fs.read_file(path).await.unwrap(), content);
+        assert_eq!(fs.get_xattr(path, "user.k", true).await.unwrap(), b"v");
+    }
+    // A fresh reservation after reopening never reuses a published identity.
+    let next = fs.reserve_unnamed_inode("/dir").await.unwrap();
+    assert!(next > chunked_ino);
+}
+
+/// Unlink, hard link, and rename persist only the rows they touch; reopening
+/// must still see exactly the in-memory namespace, inode, and block state.
+#[tokio::test]
+async fn sqlite_store_persists_namespace_changes_incrementally() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("metadata.sqlite");
+    let block_root = temp.path().join("blocks");
+    let options = ChunkedFsOptions {
+        inline_threshold: 4,
+        chunk_size: 8,
+        ..ChunkedFsOptions::default()
+    };
+    let shared = b"0123456789abcdef".to_vec();
+    {
+        let fs = ChunkedFs::with_options(
+            SqliteMetadataStore::open(&db).unwrap(),
+            FileBlockStore::new(&block_root).unwrap(),
+            options.clone(),
+        );
+        fs.mkdir("/dir", false).await.unwrap();
+        fs.mkdir("/dir/sub", false).await.unwrap();
+        fs.write_file("/dir/a", &shared).await.unwrap();
+        fs.write_file("/dir/c", b"replacement-data").await.unwrap();
+        fs.write_file("/dir/doomed", b"zzzzzzzzzzzzzzzz")
+            .await
+            .unwrap();
+        fs.link("/dir/a", "/dir/b").await.unwrap();
+        // Replace one name of a hard-linked inode; the inode survives via /dir/a.
+        fs.rename("/dir/c", "/dir/b").await.unwrap();
+        // Last link of an inode with unique blocks: its chunks and refs go.
+        fs.remove_file("/dir/doomed").await.unwrap();
+        fs.rename("/dir/sub", "/moved").await.unwrap();
+        fs.remove_dir("/moved").await.unwrap();
+        fs.link("/dir/a", "/dir/a2").await.unwrap();
+        fs.remove_file("/dir/a").await.unwrap();
+    }
+
+    let fs = ChunkedFs::with_options(
+        SqliteMetadataStore::open(&db).unwrap(),
+        FileBlockStore::new(&block_root).unwrap(),
+        options,
+    );
+    let mut names = fs.read_dir("/dir").await.unwrap();
+    names.sort();
+    assert_eq!(names, vec!["a2", "b"]);
+    assert!(!fs.exists("/moved").await);
+    assert_eq!(fs.read_file("/dir/a2").await.unwrap(), shared);
+    assert_eq!(fs.stat("/dir/a2").await.unwrap().nlink, 1);
+    assert_eq!(fs.read_file("/dir/b").await.unwrap(), b"replacement-data");
+
+    let connection = Connection::open(&db).unwrap();
+    let count = |sql: &str| -> i64 { connection.query_row(sql, [], |row| row.get(0)).unwrap() };
+    // Only the shared inode and the replacement remain as regular files.
+    assert_eq!(
+        count("SELECT COUNT(*) FROM agentos_fs_inodes WHERE kind = 0"),
+        2
+    );
+    assert_eq!(count("SELECT COUNT(*) FROM agentos_fs_dentries"), 3);
+    // Two chunks each for the two surviving 16-byte files.
+    assert_eq!(count("SELECT COUNT(*) FROM agentos_fs_chunks"), 4);
+    assert_eq!(count("SELECT COUNT(*) FROM agentos_fs_block_refs"), 4);
+    assert_eq!(
+        count("SELECT COUNT(*) FROM agentos_fs_chunks WHERE ino NOT IN (SELECT ino FROM agentos_fs_inodes)"),
+        0
+    );
+}

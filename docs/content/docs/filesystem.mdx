@@ -35,9 +35,12 @@ returns `false` on a backend failure, as in Node.js; a non-missing-file callback
 failure or invalid `exists` response is reported through the sidecar's configured
 logging sink with `ERR_AGENTOS_MOUNT_EXISTS`.
 
-`O_TMPFILE` works on the default in-memory root filesystem. Custom writable
-mounts can return `EOPNOTSUPP`; use an exclusive named temporary file when a
-mount does not support anonymous files.
+`O_TMPFILE` works on the default in-memory root filesystem and on writable
+`memory`, `chunked_local`, and `chunked_s3` mounts. The unnamed file belongs to
+the mount that holds its directory: link it with `linkat(AT_EMPTY_PATH)` into
+that mount, or get `EXDEV`. Other custom mounts, such as host directories and
+JavaScript drivers, return `EOPNOTSUPP`; use an exclusive named temporary file
+there.
 
 Large-file streaming is a follow-up. Current actions enforce bounded payloads
 and fail with a typed limit error.

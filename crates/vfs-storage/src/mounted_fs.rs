@@ -1,9 +1,10 @@
 use agentos_driver_tokio::{BlockingJobError, DriverHandle};
 use agentos_vfs_core::posix::{
-    FileExtent, MountedFileSystem, VfsError as PosixVfsError, VfsResult as PosixVfsResult,
-    VirtualDirEntry, VirtualStat,
+    FileExtent, MountedFileSystem, ReservedUnnamedInode, VfsError as PosixVfsError,
+    VfsResult as PosixVfsResult, VirtualDirEntry, VirtualStat, S_IFREG,
 };
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -309,6 +310,106 @@ where
         })
     }
 
+    fn reserve_unnamed_inode(
+        &mut self,
+        directory: &str,
+    ) -> PosixVfsResult<(ReservedUnnamedInode, VirtualStat)> {
+        let inner = Arc::clone(&self.inner);
+        let directory = directory.to_owned();
+        let reserved_bytes = directory.len();
+        let ino = self.run(reserved_bytes, async move {
+            inner.reserve_unnamed_inode(&directory).await
+        })?;
+        let now = agentos_vfs_core::engine::Timespec::now();
+        let now_ms = timespec_ms(now);
+        let stat = VirtualStat {
+            mode: S_IFREG | 0o600,
+            size: 0,
+            blocks: 0,
+            dev: self.device_id,
+            rdev: 0,
+            is_directory: false,
+            is_symbolic_link: false,
+            atime_ms: now_ms,
+            atime_nsec: now.nsec,
+            mtime_ms: now_ms,
+            mtime_nsec: now.nsec,
+            ctime_ms: now_ms,
+            ctime_nsec: now.nsec,
+            birthtime_ms: now_ms,
+            ino,
+            nlink: 0,
+            uid: 0,
+            gid: 0,
+        };
+        Ok((ReservedUnnamedInode::new(self.device_id, ino), stat))
+    }
+
+    fn link_unnamed_inode(
+        &mut self,
+        identity: &ReservedUnnamedInode,
+        stat: &VirtualStat,
+        destination: &str,
+        data: &mut Vec<u8>,
+        xattrs: &mut BTreeMap<String, Vec<u8>>,
+    ) -> PosixVfsResult<()> {
+        if identity.dev() != self.device_id {
+            return Err(PosixVfsError::new(
+                "EXDEV",
+                "unnamed inode belongs to another filesystem",
+            ));
+        }
+        if (stat.dev, stat.ino) != (identity.dev(), identity.ino()) {
+            return Err(PosixVfsError::new(
+                "ESTALE",
+                "unnamed file metadata does not match reservation",
+            ));
+        }
+        if stat.nlink != 0 || stat.mode & 0o170000 != S_IFREG || stat.size != data.len() as u64 {
+            return Err(PosixVfsError::new(
+                "EINVAL",
+                "unnamed inode image is inconsistent",
+            ));
+        }
+        let inner = Arc::clone(&self.inner);
+        let destination = destination.to_owned();
+        let reserved_bytes = destination.len().saturating_add(data.len());
+        let ino = identity.ino();
+        let mode = stat.mode;
+        let (uid, gid) = (stat.uid, stat.gid);
+        let atime = ms_nsec_to_timespec(stat.atime_ms, Some(stat.atime_nsec));
+        let mtime = ms_nsec_to_timespec(stat.mtime_ms, Some(stat.mtime_nsec));
+        let birthtime = ms_nsec_to_timespec(stat.birthtime_ms, None);
+        // The engine call runs on a blocking worker, so it needs owned
+        // buffers. Share them and recover them if publishing fails.
+        let shared_data = Arc::new(std::mem::take(data));
+        let shared_xattrs = Arc::new(std::mem::take(xattrs));
+        let (worker_data, worker_xattrs) = (Arc::clone(&shared_data), Arc::clone(&shared_xattrs));
+        let result = self.run(reserved_bytes, async move {
+            inner
+                .link_unnamed_inode(
+                    ino,
+                    &destination,
+                    agentos_vfs_core::engine::UnnamedFileImage {
+                        mode,
+                        uid,
+                        gid,
+                        atime,
+                        mtime,
+                        birthtime,
+                        data: &worker_data,
+                        xattrs: &worker_xattrs,
+                    },
+                )
+                .await
+        });
+        if result.is_err() {
+            *data = Arc::try_unwrap(shared_data).unwrap_or_else(|shared| (*shared).clone());
+            *xattrs = Arc::try_unwrap(shared_xattrs).unwrap_or_else(|shared| (*shared).clone());
+        }
+        result
+    }
+
     fn chmod(&mut self, path: &str, mode: u32) -> PosixVfsResult<()> {
         let inner = Arc::clone(&self.inner);
         let path = path.to_owned();
@@ -585,6 +686,17 @@ fn convert_stat(stat: agentos_vfs_core::engine::VirtualStat, device_id: u64) -> 
         nlink: stat.nlink,
         uid: stat.uid,
         gid: stat.gid,
+    }
+}
+
+/// Inverse of [`convert_stat`]'s split time fields: whole seconds come from
+/// `ms`, and `nsec` (when the stat carries one) supplies the sub-second part.
+fn ms_nsec_to_timespec(ms: u64, nsec: Option<u32>) -> agentos_vfs_core::engine::Timespec {
+    agentos_vfs_core::engine::Timespec {
+        sec: i64::try_from(ms / 1_000).unwrap_or(i64::MAX),
+        nsec: nsec
+            .filter(|nsec| *nsec < 1_000_000_000)
+            .unwrap_or(((ms % 1_000) as u32) * 1_000_000),
     }
 }
 
