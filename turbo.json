@@ -8,7 +8,11 @@
 		"AGENTOS_CI_CODE_ONLY_BUILD"
 	],
 	"globalPassThroughEnv": [
-		"CARGO_TARGET_DIR"
+		"AGENTOS_FLAT_FIXTURE_CACHE_ROOT",
+		"CARGO_HOME",
+		"CARGO_TARGET_DIR",
+		"RUSTUP_HOME",
+		"RUSTUP_TOOLCHAIN"
 	],
 	"globalDependencies": [
 		"crates/sidecar-protocol/protocol/**",
