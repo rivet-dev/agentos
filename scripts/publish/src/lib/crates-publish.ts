@@ -216,28 +216,41 @@ export function purgeCachedOverlayCrates(
 		}
 	}
 
-	// Fingerprints live in <target>/<profile>/.fingerprint, or one level deeper
-	// under a target triple. Removing a crate's fingerprints forces Cargo to
-	// rebuild it from the freshly packaged source.
+	// Older Cargo keeps fingerprints in <profile>/.fingerprint/<name>-<hash>;
+	// newer Cargo (1.100 on CI) keeps them in <profile>/build/<name>/<hash>/fingerprint.
+	// Removing a crate's fingerprints forces Cargo to rebuild it from the freshly
+	// packaged source.
 	const names = new Set(order);
-	for (const fingerprints of findFingerprintDirs(targetDir, 3)) {
-		for (const entry of readdirSync(fingerprints)) {
-			const match = /^(.+)-[0-9a-f]{16}$/.exec(entry);
-			if (match && names.has(match[1])) {
-				rmSync(join(fingerprints, entry), { recursive: true, force: true });
+	for (const profile of findProfileDirs(targetDir)) {
+		const fingerprints = join(profile, ".fingerprint");
+		if (existsSync(fingerprints)) {
+			for (const entry of readdirSync(fingerprints)) {
+				const match = /^(.+)-[0-9a-f]{16}$/.exec(entry);
+				if (match && names.has(match[1])) {
+					rmSync(join(fingerprints, entry), { recursive: true, force: true });
+				}
 			}
+		}
+		for (const name of names) {
+			rmSync(join(profile, "build", name), { recursive: true, force: true });
 		}
 	}
 }
 
-function findFingerprintDirs(dir: string, depth: number): string[] {
-	if (depth === 0 || !existsSync(dir)) return [];
+// Profile directories are <target>/<profile> or <target>/<triple>/<profile>;
+// Cargo creates an `examples` directory in each one, in every layout.
+function findProfileDirs(targetDir: string): string[] {
+	const subdirs = (dir: string) =>
+		existsSync(dir)
+			? readdirSync(dir, { withFileTypes: true })
+					.filter((entry) => entry.isDirectory())
+					.map((entry) => join(dir, entry.name))
+			: [];
+	const isProfile = (dir: string) => existsSync(join(dir, "examples"));
 	const found: string[] = [];
-	for (const entry of readdirSync(dir, { withFileTypes: true })) {
-		if (!entry.isDirectory()) continue;
-		const path = join(dir, entry.name);
-		if (entry.name === ".fingerprint") found.push(path);
-		else found.push(...findFingerprintDirs(path, depth - 1));
+	for (const dir of subdirs(targetDir)) {
+		if (isProfile(dir)) found.push(dir);
+		else found.push(...subdirs(dir).filter(isProfile));
 	}
 	return found;
 }
