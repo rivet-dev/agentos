@@ -630,7 +630,7 @@ struct OwnedKernelFetchSocket {
     readiness_notify: Arc<tokio::sync::Notify>,
     kernel_pid: u32,
     socket_id: SocketId,
-    capability: Option<agentos_driver_tokio::capability::CapabilityLease>,
+    capability: Option<crate::state::VmFetchCapability>,
     armed: bool,
     // The serialized request and how much of it the guest socket has accepted.
     // A request larger than the peer's receive window is written as the guest
@@ -821,7 +821,9 @@ fn open_owned_kernel_http_socket(
             })
             .map_err(kernel_error)?;
         let capability = match pending_capability.commit(CapabilityBackend::Kernel { socket_id }) {
-            Ok(capability) => capability,
+            Ok(capability) => {
+                crate::state::VmFetchCapability::new(capability, vm.runtime_context.clone())
+            }
             Err(error) => {
                 if let Err(cleanup) = close_kernel_socket_idempotent(&mut vm.kernel, kernel_pid, socket_id) {
                     eprintln!("ERR_AGENTOS_VM_FETCH_SOCKET_CLEANUP: capability rollback failed: {cleanup}");
