@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { findCratePublishOrderProblems } from "./crates-publish.js";
+import { findCratePublishOrderProblems, purgeCachedOverlayCrates } from "./crates-publish.js";
 
 function write(root: string, rel: string, contents: string) {
 	const path = join(root, rel);
@@ -56,6 +56,55 @@ test("a crate listed before an optional agentOS dependency fails the rehearsal",
 		assert.deepEqual(problems, [
 			"agentos-vm depends on agentos-client (normal, optional), but agentos-client publishes later (position 2 > 1 in RUST_CRATE_ORDER); cargo publish -p agentos-vm cannot resolve it on crates.io",
 		]);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+// CI keeps CARGO_HOME and the target directory across runs of different
+// branches. A rehearsal must verify against the sources packaged in this run,
+// not another run's crates at the same rehearsal version.
+test("a repeated rehearsal at the same version verifies against the new sources", () => {
+	const root = mkdtempSync(join(tmpdir(), "publish-crate-reuse-"));
+	try {
+		write(
+			root,
+			"Cargo.toml",
+			[
+				"[workspace]",
+				'members = ["crates/agentos-contract", "crates/agentos-vm"]',
+				'resolver = "2"',
+				"[workspace.package]",
+				'version = "0.0.0-rehearsal.0"',
+				"",
+			].join("\n"),
+		);
+		crate(root, "agentos-contract");
+		crate(
+			root,
+			"agentos-vm",
+			'[dependencies]\nagentos-contract = { path = "../agentos-contract", version = "0.0.0-rehearsal.0" }\n',
+		);
+		const order = ["agentos-contract", "agentos-vm"];
+		const targetDir = join(root, "target");
+		const cargoHome = join(root, "cargo-home");
+		const rehearse = (field: string) => {
+			write(root, "crates/agentos-contract/src/lib.rs", `pub struct Sleep { pub ${field}: u64 }\n`);
+			write(
+				root,
+				"crates/agentos-vm/src/lib.rs",
+				`pub fn sleep(s: agentos_contract::Sleep) -> u64 { s.${field} }\n`,
+			);
+			purgeCachedOverlayCrates(order, "0.0.0-rehearsal.0", targetDir, cargoHome);
+			execFileSync("cargo", ["package", "--offline", "--allow-dirty", "-p", "agentos-contract", "-p", "agentos-vm"], {
+				cwd: root,
+				stdio: ["ignore", "ignore", "pipe"],
+				env: { ...process.env, CARGO_HOME: cargoHome, CARGO_TARGET_DIR: targetDir },
+			});
+		};
+
+		rehearse("duration_ns");
+		rehearse("duration_ms");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
