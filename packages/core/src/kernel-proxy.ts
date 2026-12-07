@@ -76,19 +76,9 @@ export function serializeMountConfigForSidecar(
 const SYNTHETIC_PID_BASE = 1_000_000;
 const MISSING_EXIT_EVENT_GRACE_MS = 500;
 const PROTECTED_READ_ONLY_GUEST_ROOTS = ["/etc/agentos"] as const;
-const TRAILING_OUTPUT_DRAIN_INTERVAL_MS = 10;
+// Bounds the wait for a process's ordered `process_exited` event after its
+// exit was learned another way (local kill, snapshot fallback).
 const TRAILING_OUTPUT_DRAIN_MAX_MS = 250;
-const TRAILING_OUTPUT_DRAIN_QUIET_TURNS = 2;
-
-async function drainTrailingProcessOutputTurn(delayMs = 0): Promise<void> {
-	// Native-sidecar `process_output` events can lag one macrotask behind the
-	// terminal `process_exited` notification for very short-lived processes, and
-	// under suite load the sidecar event pump can need a little extra time to
-	// flush delayed output through its listener callbacks.
-	await new Promise<void>((resolve) => {
-		setTimeout(resolve, delayMs);
-	});
-}
 
 const PREFERRED_SIGNAL_NAMES = [
 	"SIGHUP",
@@ -325,8 +315,9 @@ interface TrackedProcessEntry {
 	pendingKillSignal: number | null;
 	waitWithFallbackPromise: Promise<number> | null;
 	hostExitObservedAt: number | null;
-	outputGeneration: number;
 	exitViaEvent: boolean;
+	outputEnd: Promise<void>;
+	resolveOutputEnd: () => void;
 }
 
 interface SidecarKernelProxyOptions {
@@ -577,8 +568,6 @@ export class SidecarKernelProxy {
 				? await readExitCode().catch(() => shellExitCode)
 				: shellExitCode;
 
-			await drainTrailingProcessOutputTurn();
-
 			return {
 				exitCode,
 				...capture.finish(),
@@ -705,6 +694,10 @@ export class SidecarKernelProxy {
 			resolveWait = resolve;
 			rejectWait = reject;
 		});
+		let resolveOutputEnd!: () => void;
+		const outputEnd = new Promise<void>((resolve) => {
+			resolveOutputEnd = resolve;
+		});
 
 		const entry: TrackedProcessEntry = {
 			pid,
@@ -736,8 +729,9 @@ export class SidecarKernelProxy {
 			pendingKillSignal: null,
 			waitWithFallbackPromise: null,
 			hostExitObservedAt: null,
-			outputGeneration: 0,
 			exitViaEvent: false,
+			outputEnd,
+			resolveOutputEnd,
 		};
 		this.trackedProcesses.set(pid, entry);
 		this.trackedProcessesById.set(processId, entry);
@@ -1569,25 +1563,20 @@ export class SidecarKernelProxy {
 			return;
 		}
 
-		let observedGeneration = entry.outputGeneration;
-		let quietTurns = 0;
-		let delayMs = 0;
-		const deadline = Date.now() + TRAILING_OUTPUT_DRAIN_MAX_MS;
-
-		while (quietTurns < TRAILING_OUTPUT_DRAIN_QUIET_TURNS) {
-			const remainingMs = deadline - Date.now();
-			if (remainingMs <= 0) {
-				return;
-			}
-
-			await drainTrailingProcessOutputTurn(Math.min(delayMs, remainingMs));
-			if (entry.outputGeneration === observedGeneration) {
-				quietTurns += 1;
-			} else {
-				observedGeneration = entry.outputGeneration;
-				quietTurns = 0;
-			}
-			delayMs = TRAILING_OUTPUT_DRAIN_INTERVAL_MS;
+		// The sidecar sends a process's output before its exit on the ordered
+		// event lane, so the dispatched `process_exited` event ends the output.
+		// An exit learned another way (local kill, snapshot fallback) can arrive
+		// while output is still queued; wait a bounded time for the ordered end.
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			await Promise.race([
+				entry.outputEnd,
+				new Promise<void>((resolve) => {
+					timer = setTimeout(resolve, TRAILING_OUTPUT_DRAIN_MAX_MS);
+				}),
+			]);
+		} finally {
+			if (timer !== undefined) clearTimeout(timer);
 		}
 	}
 
@@ -1625,6 +1614,17 @@ export class SidecarKernelProxy {
 	}
 
 	private async runEventPump(): Promise<void> {
+		try {
+			await this.pumpProcessEvents();
+		} finally {
+			// No output can be dispatched once the pump stops.
+			for (const entry of this.trackedProcesses.values()) {
+				entry.resolveOutputEnd();
+			}
+		}
+	}
+
+	private async pumpProcessEvents(): Promise<void> {
 		while (!this.disposed) {
 			try {
 				const event = await this.client.waitForEvent({ any: true }, undefined, {
@@ -1635,7 +1635,6 @@ export class SidecarKernelProxy {
 					if (!entry) {
 						continue;
 					}
-					entry.outputGeneration += 1;
 					void this.refreshProcessSnapshot().catch(() => {});
 					if (!this.signalRefreshes.has(entry.pid)) {
 						this.signalRefreshes.set(
@@ -1665,6 +1664,9 @@ export class SidecarKernelProxy {
 					void this.refreshProcessSnapshot().catch(() => {});
 					entry.exitViaEvent = true;
 					this.finishProcess(entry, event.payload.exit_code);
+					// Output precedes the exit on this ordered lane and the pump
+					// dispatched it above, so nothing for this process can follow.
+					entry.resolveOutputEnd();
 				}
 			} catch (error) {
 				if (this.disposed) {

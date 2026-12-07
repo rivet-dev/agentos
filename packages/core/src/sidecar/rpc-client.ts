@@ -206,16 +206,6 @@ function logStructuredSidecarEvent(
 	);
 }
 
-async function drainTrailingProcessOutputTurn(delayMs = 0): Promise<void> {
-	// Sidecar `process_output` events can lag one macrotask behind the
-	// terminal `process_exited` notification for very short-lived processes, and
-	// under suite load the sidecar event pump can need a little extra time to
-	// flush delayed output through its listener callbacks.
-	await new Promise<void>((resolve) => {
-		setTimeout(resolve, delayMs);
-	});
-}
-
 const PREFERRED_SIGNAL_NAMES = [
 	"SIGHUP",
 	"SIGINT",
@@ -805,8 +795,6 @@ export class SidecarKernelProxy {
 				? await readExitCode().catch(() => shellExitCode)
 				: shellExitCode;
 
-			await drainTrailingProcessOutputTurn();
-
 			return {
 				exitCode,
 				...(proc.exitSignal != null ? { exitSignal: proc.exitSignal } : {}),
@@ -886,8 +874,6 @@ export class SidecarKernelProxy {
 				},
 				deadlineMs,
 			);
-
-			await drainTrailingProcessOutputTurn();
 
 			return {
 				exitCode,
