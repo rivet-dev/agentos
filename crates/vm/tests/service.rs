@@ -23944,6 +23944,90 @@ await new Promise(() => {});
             }
         }
 
+        fn javascript_http_server_listens_on_string_ports() {
+            assert_node_available();
+
+            let mut sidecar = create_test_sidecar();
+            let (connection_id, session_id) =
+                authenticate_and_open_session(&mut sidecar).expect("authenticate and open session");
+            let vm_id = create_vm(
+                &mut sidecar,
+                &connection_id,
+                &session_id,
+                PermissionsPolicy::allow_all(),
+            )
+            .expect("create vm");
+            let server_cwd = temp_dir("agentos-vm-http-listen-string-port-cwd");
+            write_fixture(
+                &server_cwd.join("entry.mjs"),
+                r#"
+import http from "node:http";
+
+// Every form of the port that Node accepts, each with the listening callback last.
+const forms = [
+  [3000],
+  ["3001"],
+  [process.env.PORT],
+  [{ port: "3003" }],
+  [{ port: 3004, host: "127.0.0.1" }],
+  ["3005", "127.0.0.1", 511],
+];
+const ports = [];
+for (const form of forms) {
+  const server = http.createServer((req, res) => res.end(String(server.address().port)));
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(...form, resolve);
+  });
+  ports.push(server.address().port);
+}
+console.log(`PORTS ${ports.join(",")}`);
+await new Promise(() => {});
+"#,
+            );
+            start_javascript_entry_with_env(
+                &mut sidecar,
+                &vm_id,
+                &server_cwd,
+                "proc-js-server",
+                BTreeMap::from([(String::from("PORT"), String::from("3002"))]),
+            );
+            let stdout =
+                wait_for_process_stdout_contains(&mut sidecar, &vm_id, "proc-js-server", "PORTS ");
+            assert!(
+                stdout.contains("PORTS 3000,3001,3002,3003,3004,3005"),
+                "each server must bind the port it was given, got {stdout:?}"
+            );
+
+            // The server given `process.env.PORT` answers on that port.
+            let response = dispatch_host_vm_fetch(
+                &mut sidecar,
+                990,
+                &connection_id,
+                &session_id,
+                &vm_id,
+                3002,
+                "/",
+                None,
+            )
+            .expect("fetch the server listening on the env port");
+            sidecar
+                .kill_process_internal(&vm_id, "proc-js-server", "SIGKILL")
+                .expect("kill javascript server process");
+            match response.response.payload {
+                ResponsePayload::VmFetchResult(result) => {
+                    let parsed: Value =
+                        serde_json::from_str(&result.response_json).expect("parse fetch response");
+                    assert_eq!(parsed["status"], Value::from(200));
+                    assert_eq!(
+                        parsed["body"],
+                        Value::String(base64::engine::general_purpose::STANDARD.encode("3002"))
+                    );
+                }
+                other => panic!("unexpected vm_fetch response payload: {other:?}"),
+            }
+        }
+
         fn vm_fetch_writes_a_request_body_larger_than_the_socket_window() {
             assert_node_available();
 
@@ -29011,6 +29095,11 @@ try {
         }
 
         #[test]
+        fn aae_javascript_http_server_listens_on_string_ports() {
+            run_isolated_service_test("http-listen-string-port");
+        }
+
+        #[test]
         fn aae_vm_fetch_writes_a_request_body_larger_than_the_socket_window() {
             run_isolated_service_test("vm-fetch-kernel-tcp-large-request");
         }
@@ -29241,6 +29330,9 @@ try {
                 }
                 "vm-fetch-kernel-tcp-success" => {
                     vm_fetch_reaches_javascript_http_server_over_kernel_tcp();
+                }
+                "http-listen-string-port" => {
+                    javascript_http_server_listens_on_string_ports();
                 }
                 "vm-fetch-kernel-tcp-large-request" => {
                     vm_fetch_writes_a_request_body_larger_than_the_socket_window();
