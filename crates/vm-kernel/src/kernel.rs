@@ -675,6 +675,12 @@ impl KernelProcessHandle {
             .begin_signal_delivery_for_thread(self.pid, thread_id)?)
     }
 
+    pub fn signal_delivery_in_progress(&self, thread_id: u32) -> KernelResult<bool> {
+        Ok(self
+            .processes
+            .signal_delivery_in_progress(self.pid, thread_id)?)
+    }
+
     pub fn end_signal_delivery(&self, token: u64) -> KernelResult<()> {
         Ok(self.processes.end_signal_delivery(self.pid, token)?)
     }

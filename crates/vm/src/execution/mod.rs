@@ -242,7 +242,7 @@ use crate::executor::{
         DirectHostReplyHandle, ExecutionBackend, ExecutionBackendKind, ExecutionEvent,
         ExecutionExit, ExecutionWakeHandle, ExecutionWakeIdentity, HostCallIdentity, HostCallReply,
         HostServiceError, PayloadLimit, PublishedSignalCheckpoint, ShutdownOutcome, ShutdownReason,
-        SignalCheckpointOutcome, SynchronousFdWritePolicy,
+        SignalCheckpointOutcome, SignalHandlerNesting, SynchronousFdWritePolicy,
     },
     CreateWasmContextRequest, ExecutionSignalDispositionAction, ExecutionSignalHandlerRegistration,
     GuestRuntimeConfig, HostRpcRequest, JavascriptSyncRpcResponder,
@@ -284,7 +284,8 @@ use agentos_vm_kernel::permissions::NetworkOperation;
 use agentos_vm_kernel::poll::{PollEvents, PollFd, PollTargetEntry, POLLERR, POLLHUP, POLLIN};
 use agentos_vm_kernel::process_runtime::ProcessRuntimeIdentity;
 use agentos_vm_kernel::process_table::{
-    ProcessPermissionTier, ProcessStatus, SigmaskHow, SignalSet, WaitPidFlags, SIGTERM,
+    ProcessPermissionTier, ProcessStatus, SigmaskHow, SignalSet, WaitPidFlags,
+    MAIN_SIGNAL_THREAD_ID, SIGTERM,
 };
 use agentos_vm_kernel::pty::MAX_PTY_BUFFER_BYTES;
 use agentos_vm_kernel::socket_table::{

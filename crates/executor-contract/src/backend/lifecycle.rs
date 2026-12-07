@@ -61,6 +61,21 @@ pub enum SynchronousFdWritePolicy {
     NonblockingRetry,
 }
 
+/// Whether a guest can run a newly claimed signal handler inside one that is
+/// still running.
+///
+/// Kernel signal delivery scopes end in strict LIFO order. A guest that takes
+/// each published delivery at its own safe points runs a later delivery
+/// nested inside an earlier one and ends it first. A guest that dispatches
+/// published deliveries as events runs each handler to completion and ends
+/// its delivery before the next handler starts, so the sidecar must not claim
+/// a second delivery for it until the first has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalHandlerNesting {
+    Nested,
+    Serial,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownReason {
     Completed,
@@ -150,6 +165,10 @@ pub trait ExecutionBackend {
     fn write_stdin(&mut self, bytes: &[u8]) -> Result<(), HostServiceError>;
 
     fn close_stdin(&mut self) -> Result<(), HostServiceError>;
+
+    fn signal_handler_nesting(&self) -> SignalHandlerNesting {
+        SignalHandlerNesting::Nested
+    }
 
     fn deliver_signal_checkpoint(
         &self,

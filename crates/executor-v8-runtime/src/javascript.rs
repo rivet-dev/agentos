@@ -12,7 +12,7 @@ use crate::asset_cache::{
 use crate::backend::{
     DirectHostReplyTarget, ExecutionBackend, ExecutionBackendKind, ExecutionExit,
     ExecutionWakeHandle, ExecutionWakeIdentity, HostCallReply, HostServiceError, ShutdownOutcome,
-    ShutdownReason, SignalCheckpointOutcome,
+    ShutdownReason, SignalCheckpointOutcome, SignalHandlerNesting,
 };
 use crate::signal::ExecutionSignalHandlerRegistration;
 use agentos_driver_tokio::accounting::ResourceClass;
@@ -3211,6 +3211,12 @@ impl ExecutionBackend for JavascriptExecution {
         JavascriptExecution::close_stdin(self).map_err(|error| {
             HostServiceError::new("ERR_AGENTOS_EXECUTION_STDIN", error.to_string())
         })
+    }
+
+    /// The guest bridge dispatches each published signal as an event, runs
+    /// its listeners to completion, and then ends that delivery.
+    fn signal_handler_nesting(&self) -> SignalHandlerNesting {
+        SignalHandlerNesting::Serial
     }
 
     fn deliver_signal_checkpoint(

@@ -467,7 +467,19 @@ impl ActiveProcess {
                 self.apply_backend_shutdown_outcome(outcome)?;
             }
 
-            if controls.checkpoint {
+            // A guest that runs signal handlers serially ends its delivery
+            // before it starts the next handler, so a second delivery claimed
+            // above the one it still owns would make that end cross the
+            // kernel's strict-LIFO scope. Leave the signal pending instead:
+            // ending the current delivery requeues it as a fresh checkpoint.
+            let serial_handler_running = controls.checkpoint
+                && ExecutionBackend::signal_handler_nesting(&self.execution)
+                    == SignalHandlerNesting::Serial
+                && self
+                    .kernel_handle
+                    .signal_delivery_in_progress(MAIN_SIGNAL_THREAD_ID)
+                    .map_err(kernel_error)?;
+            if controls.checkpoint && !serial_handler_running {
                 // A combined ppoll owns its temporary mask. Select a signal
                 // while that mask is still active, but atomically restore the
                 // caller's mask before constructing the handler frame. This is
@@ -3467,6 +3479,10 @@ impl ExecutionBackend for ActiveExecution {
 
     fn close_stdin(&mut self) -> Result<(), HostServiceError> {
         self.backend_mut().close_stdin()
+    }
+
+    fn signal_handler_nesting(&self) -> SignalHandlerNesting {
+        self.backend().signal_handler_nesting()
     }
 
     fn deliver_signal_checkpoint(
