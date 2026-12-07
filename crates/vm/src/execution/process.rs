@@ -834,6 +834,20 @@ impl ActiveProcess {
         self.paused_execution_event.is_some() || !self.pending_execution_events.is_empty()
     }
 
+    /// Whether any event source this process polls still holds durable work:
+    /// the local staging deque, the executor's own event receiver, or the
+    /// common host-operation queue. Every producer shares one coalesced wake
+    /// edge, so a bounded turn that takes one event must probe all of them
+    /// before deciding no continuation edge is owed.
+    pub(crate) fn has_pending_source_events(&self) -> Result<bool, VmError> {
+        Ok(self.has_queued_execution_events()
+            || self.execution.has_pending_events()
+            || self
+                .common_execution_events
+                .has_pending()
+                .map_err(VmError::from)?)
+    }
+
     pub(super) fn queue_pending_polled_execution_event(
         &mut self,
         polled: PolledExecutionEvent,

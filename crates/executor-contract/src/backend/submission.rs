@@ -273,6 +273,20 @@ impl fmt::Debug for ExecutionEventReceiver {
 }
 
 impl ExecutionEventReceiver {
+    /// Non-consuming probe for durable queued work. Producers wake the
+    /// consumer through a coalesced edge, so a consumer that takes only part
+    /// of its sources in one turn must use this probe to decide whether it
+    /// owes itself a continuation edge.
+    pub fn has_pending(&self) -> Result<bool, HostServiceError> {
+        self.queue
+            .state
+            .lock()
+            .map_err(|_| {
+                HostServiceError::new("EIO", "common execution-event queue lock is poisoned")
+            })
+            .map(|state| !state.events.is_empty())
+    }
+
     pub fn try_recv(&self) -> Result<Option<ExecutionEvent>, HostServiceError> {
         self.queue
             .state

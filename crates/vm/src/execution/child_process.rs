@@ -14009,6 +14009,119 @@ pub(super) mod child_event_claim_tests {
             .await;
     }
 
+    // A WASM guest that writes stdout and then calls sigprocmask produces two
+    // durable events behind one coalesced producer edge: the staged output
+    // event and a common host-operation call. The bounded root turn takes
+    // only the first; the common queue must still earn a continuation edge or
+    // the guest stays parked in its host call until an unrelated wake.
+    #[tokio::test(flavor = "current_thread")]
+    async fn root_common_host_call_behind_staged_event_rearms_continuation() {
+        use crate::executor::backend::{direct_host_reply_channel, HostCallIdentity};
+        use crate::executor::host::{
+            HostOperation, SignalMaskHow, SignalOperation, SignalSetValue,
+        };
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (mut sidecar, vm_id) =
+                    sidecar_with_test_vm(agentos_driver_tokio::DEFAULT_PROTOCOL_MAX_PROCESS_EVENTS)
+                        .await;
+                let root_id = String::from("root-common-host-call");
+                let _receiver = {
+                    let mut vm = sidecar.vms.get_mut(&vm_id).expect("common host-call VM");
+                    let mut root = host_function_process(&mut vm, "root common host call", None);
+                    root.queue_pending_execution_event(rpc(1))
+                        .expect("stage the earlier event");
+                    let identity = root.kernel_handle.runtime_identity();
+                    let (reply, receiver) = direct_host_reply_channel(
+                        HostCallIdentity {
+                            generation: identity.generation,
+                            pid: identity.pid,
+                            call_id: 2,
+                        },
+                        1024,
+                    )
+                    .expect("common host-call reply");
+                    let admission = root
+                        .host_capabilities
+                        .admit_request(std::mem::size_of::<SignalSetValue>())
+                        .expect("admit common host call");
+                    root.host_capabilities
+                        .submit(
+                            HostOperation::Signal(SignalOperation::UpdateMask {
+                                how: SignalMaskHow::Block,
+                                set: SignalSetValue(1 << (17 - 1)),
+                            }),
+                            reply,
+                            admission,
+                        )
+                        .expect("queue common host call");
+                    vm.active_processes.insert(root_id.clone(), root);
+                    receiver
+                };
+
+                // Both producers have fired; consume their one coalesced permit.
+                sidecar.process_event_notify.notify_one();
+                tokio::time::timeout(
+                    Duration::from_millis(50),
+                    sidecar.process_event_notify.notified(),
+                )
+                .await
+                .expect("initial coalesced producer edge");
+                let ownership =
+                    OwnershipScope::session("child-claim-connection", "child-claim-session");
+
+                let first = sidecar
+                    .pump_process_events_nowait(&ownership, 8)
+                    .expect("first root turn");
+                assert_eq!(first.host_services.len(), 1);
+                assert_eq!(event_call_id(&first.host_services[0].event), 1);
+                drop(first);
+                tokio::time::timeout(
+                    Duration::from_millis(50),
+                    sidecar.process_event_notify.notified(),
+                )
+                .await
+                .expect("a queued common host call must preserve a continuation edge");
+
+                // The edge is owed because the host call is still durable in
+                // the common queue. (A host_function root never polls that
+                // queue itself, so drain it here as the WASM executor's turn
+                // would.)
+                let queued = sidecar
+                    .vms
+                    .get_mut(&vm_id)
+                    .and_then(|mut vm| {
+                        vm.active_processes
+                            .get_mut(&root_id)
+                            .map(|root| root.common_execution_events.try_recv())
+                    })
+                    .expect("common host-call root")
+                    .expect("probe common queue");
+                assert!(matches!(
+                    queued,
+                    Some(ExecutionEvent::HostCall {
+                        operation: HostOperation::Signal(SignalOperation::UpdateMask { .. }),
+                        ..
+                    })
+                ));
+
+                let empty = sidecar
+                    .pump_process_events_nowait(&ownership, 8)
+                    .expect("drained follow-up turn");
+                assert!(!empty.emitted_any);
+                assert!(
+                    tokio::time::timeout(
+                        Duration::from_millis(10),
+                        sidecar.process_event_notify.notified(),
+                    )
+                    .await
+                    .is_err(),
+                    "a drained turn must not hot-rearm itself"
+                );
+            })
+            .await;
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn saturated_child_bridge_relay_preserves_later_exit_until_release() {
         tokio::task::LocalSet::new()
