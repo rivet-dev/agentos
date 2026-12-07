@@ -314,6 +314,91 @@ pub struct PreparedCreateVm<B> {
     extensions: Vec<Arc<dyn Extension>>,
 }
 
+/// A create-VM config parsed, normalized, and validated, with every setting
+/// derived from it alone. Produced off the protocol router by
+/// [`CreateVmConfigDecoder`].
+pub struct DecodedCreateVmConfig {
+    create_config: vm_config::CreateVmConfig,
+    root_filesystem: RootFilesystemDescriptor,
+    permissions_policy: agentos_vm_config::PermissionsPolicy,
+    limits: crate::limits::VmLimits,
+    dns: VmDnsConfig,
+    listen_policy: VmListenPolicy,
+    create_loopback_exempt_ports: BTreeSet<u16>,
+}
+
+/// Decodes create-VM configs on the control-plane blocking workers. See
+/// [`VmManager::create_vm_config_decoder`].
+pub struct CreateVmConfigDecoder {
+    runtime: Option<agentos_driver_tokio::DriverHandle>,
+    max_frame_bytes: usize,
+}
+
+impl CreateVmConfigDecoder {
+    /// Decode `config` on a control-plane blocking worker. It shares the
+    /// create admission with VM bootstrap, so a create flood decodes a
+    /// bounded number of configs at once.
+    pub async fn decode(self, config: String) -> Result<DecodedCreateVmConfig, VmError> {
+        let runtime = self.runtime.ok_or_else(|| {
+            VmError::InvalidState(String::from(
+                "ERR_AGENTOS_RUNTIME_UNAVAILABLE: VM admission requires DriverHandle",
+            ))
+        })?;
+        let max_frame_bytes = self.max_frame_bytes;
+        run_control_plane_blocking(
+            &runtime,
+            ControlPlaneJob::Create,
+            "CreateVm config decode",
+            move || decode_create_vm_config(&config, max_frame_bytes),
+            drop,
+        )
+        .await?
+    }
+}
+
+/// Parse, normalize, and validate a create-VM config. Pure: it reads no
+/// manager state, so it can run on any thread.
+fn decode_create_vm_config(
+    config: &str,
+    max_frame_bytes: usize,
+) -> Result<DecodedCreateVmConfig, VmError> {
+    let mut create_config: vm_config::CreateVmConfig =
+        serde_json::from_str(config).map_err(|error| {
+            VmError::InvalidState(format!("invalid create VM config JSON: {error}"))
+        })?;
+    create_config
+        .normalize()
+        .map_err(|error| VmError::InvalidState(format!("invalid create VM config: {error}")))?;
+    create_config
+        .validate(max_frame_bytes)
+        .map_err(|error| VmError::InvalidState(format!("invalid create VM config: {error}")))?;
+    let root_filesystem =
+        root_filesystem_protocol_descriptor_from_config(&create_config.root_filesystem);
+    let permissions_policy = resolve_profile_permissions_policy(
+        create_config.defaults_profile(),
+        create_config.permissions.clone(),
+    );
+    validate_permissions_policy(&permissions_policy)?;
+    let limits =
+        crate::limits::vm_limits_from_config(create_config.limits.as_ref(), max_frame_bytes)?;
+    let dns = vm_dns_config_from_config(create_config.dns.as_ref())?;
+    let listen_policy = vm_listen_policy_from_config(create_config.listen.as_ref())?;
+    let create_loopback_exempt_ports = create_config
+        .loopback_exempt_ports
+        .iter()
+        .copied()
+        .collect();
+    Ok(DecodedCreateVmConfig {
+        create_config,
+        root_filesystem,
+        permissions_policy,
+        limits,
+        dns,
+        listen_policy,
+        create_loopback_exempt_ports,
+    })
+}
+
 /// Fully constructed VM awaiting a short session/registry publication command.
 pub struct CompletedCreateVm<B> {
     request: crate::protocol::RequestFrame,
@@ -945,34 +1030,44 @@ where
     ) -> Result<PreparedCreateVm<B>, VmError> {
         let (connection_id, session_id) = self.session_scope_for(&request.ownership)?;
         self.require_owned_session(&connection_id, &session_id)?;
-        let mut create_config: vm_config::CreateVmConfig = serde_json::from_str(&payload.config)
-            .map_err(|error| {
-                VmError::InvalidState(format!("invalid create VM config JSON: {error}"))
-            })?;
-        create_config
-            .normalize()
-            .map_err(|error| VmError::InvalidState(format!("invalid create VM config: {error}")))?;
-        create_config
-            .validate(self.config.max_frame_bytes)
-            .map_err(|error| VmError::InvalidState(format!("invalid create VM config: {error}")))?;
-        let root_filesystem =
-            root_filesystem_protocol_descriptor_from_config(&create_config.root_filesystem);
-        let permissions_policy = resolve_profile_permissions_policy(
-            create_config.defaults_profile(),
-            create_config.permissions.clone(),
-        );
-        validate_permissions_policy(&permissions_policy)?;
-        let limits = crate::limits::vm_limits_from_config(
-            create_config.limits.as_ref(),
-            self.config.max_frame_bytes,
-        )?;
-        let dns = vm_dns_config_from_config(create_config.dns.as_ref())?;
-        let listen_policy = vm_listen_policy_from_config(create_config.listen.as_ref())?;
-        let create_loopback_exempt_ports = create_config
-            .loopback_exempt_ports
-            .iter()
-            .copied()
-            .collect();
+        let decoded = decode_create_vm_config(&payload.config, self.config.max_frame_bytes);
+        self.prepare_decoded_create_vm(request, payload, decoded)
+    }
+
+    /// A handle that decodes create-VM configs away from the caller's thread.
+    ///
+    /// Decoding a large config (a big root filesystem) takes as long as
+    /// parsing megabytes of JSON. A protocol router that decodes inline stops
+    /// serving every other VM meanwhile, so it decodes with this handle first
+    /// and then calls [`Self::prepare_decoded_create_vm`].
+    pub fn create_vm_config_decoder(&self) -> CreateVmConfigDecoder {
+        CreateVmConfigDecoder {
+            runtime: self.runtime_context.clone(),
+            max_frame_bytes: self.config.max_frame_bytes,
+        }
+    }
+
+    /// [`Self::prepare_create_vm`] for a config decoded by
+    /// [`CreateVmConfigDecoder`]. The request's own `config` is not read, so
+    /// the caller may have moved it out. Session ownership is checked before
+    /// a decode error is reported, as in [`Self::prepare_create_vm`].
+    pub fn prepare_decoded_create_vm(
+        &mut self,
+        request: &crate::protocol::RequestFrame,
+        payload: crate::protocol::CreateVmRequest,
+        decoded: Result<DecodedCreateVmConfig, VmError>,
+    ) -> Result<PreparedCreateVm<B>, VmError> {
+        let (connection_id, session_id) = self.session_scope_for(&request.ownership)?;
+        self.require_owned_session(&connection_id, &session_id)?;
+        let DecodedCreateVmConfig {
+            create_config,
+            root_filesystem,
+            permissions_policy,
+            limits,
+            dns,
+            listen_policy,
+            create_loopback_exempt_ports,
+        } = decoded?;
         let (vm_id, vm_generation) = self.allocate_vm_identity()?;
         let process_runtime_context = self.runtime_context.as_ref().cloned().ok_or_else(|| {
             VmError::InvalidState(String::from(

@@ -23,6 +23,10 @@ use tokio::sync::mpsc;
 const LARGE_ROOT_FILES: usize = 16_000;
 const ROUND_TRIP_TIMEOUT: Duration = Duration::from_secs(30);
 const READY: &[u8] = b"ready\n";
+/// Idle round trips measured before each lifecycle operation.
+const IDLE_ROUND_TRIPS: usize = 20;
+/// How many times the slowest idle round trip counts as noise, not a stall.
+const IDLE_NOISE_FACTOR: u32 = 4;
 
 fn large_root_filesystem() -> RootFilesystemConfig {
     root_filesystem_with_files(LARGE_ROOT_FILES)
@@ -148,6 +152,16 @@ impl Echo {
         .expect("echo output timed out");
     }
 
+    /// The slowest of a run of round trips with no lifecycle work running:
+    /// what scheduling noise alone costs on this runner.
+    async fn idle_slowest_round_trip(&mut self) -> Duration {
+        let mut slowest = Duration::ZERO;
+        for _ in 0..IDLE_ROUND_TRIPS {
+            slowest = slowest.max(self.round_trip().await);
+        }
+        slowest
+    }
+
     /// Echo round trips while `operation` runs. The round trip in flight
     /// when the operation ends is included, so a stall is always counted.
     async fn round_trips_during<T: Send + 'static>(
@@ -165,10 +179,22 @@ impl Echo {
     }
 }
 
-fn assert_not_stalled(phase: &str, took: Duration, round_trips: &[Duration]) {
+/// A stall shows as one echo round trip that spans most of the lifecycle
+/// operation, so the slowest round trip may exceed the runner's scheduling
+/// noise by at most a third of the operation. Noise is `IDLE_NOISE_FACTOR`
+/// times the slowest idle round trip measured just before; without it, an
+/// operation only a few round trips long (a fast dispose) on a 2-CPU runner
+/// is the same size as one contended round trip.
+fn assert_not_stalled(
+    phase: &str,
+    took: Duration,
+    idle_slowest: Duration,
+    round_trips: &[Duration],
+) {
     let slowest = round_trips.iter().max().copied().unwrap_or_default();
+    let limit = took / 3 + idle_slowest * IDLE_NOISE_FACTOR;
     eprintln!(
-        "{phase}: took {took:?}, {} echo round trips, slowest {slowest:?}",
+        "{phase}: took {took:?}, {} echo round trips, slowest {slowest:?}, idle slowest {idle_slowest:?}, limit {limit:?}",
         round_trips.len()
     );
     assert!(
@@ -177,8 +203,8 @@ fn assert_not_stalled(phase: &str, took: Duration, round_trips: &[Duration]) {
         round_trips.len()
     );
     assert!(
-        slowest < took / 3,
-        "a live process waited {slowest:?} for one stdin echo while another VM's {phase} ran for {took:?}"
+        slowest < limit,
+        "a live process waited {slowest:?} for one stdin echo while another VM's {phase} ran for {took:?} (limit {limit:?}; idle round trips took up to {idle_slowest:?})"
     );
 }
 
@@ -190,15 +216,17 @@ async fn large_vm_create_and_dispose_do_not_stall_another_vms_stdin() {
     const POOL: &str = "lifecycle-isolation-create-dispose";
     let mut echo = Echo::start(POOL).await;
 
+    let idle_slowest = echo.idle_slowest_round_trip().await;
     let (large, took, round_trips) = echo.round_trips_during(create_large_vm(POOL)).await;
     let large = large.expect("create VM with a large root filesystem");
-    assert_not_stalled("create", took, &round_trips);
+    assert_not_stalled("create", took, idle_slowest, &round_trips);
 
+    let idle_slowest = echo.idle_slowest_round_trip().await;
     let (shutdown, took, round_trips) = echo
         .round_trips_during(async move { large.shutdown().await })
         .await;
     shutdown.expect("dispose VM with a large root filesystem");
-    assert_not_stalled("dispose", took, &round_trips);
+    assert_not_stalled("dispose", took, idle_slowest, &round_trips);
 
     // Every write reached the process, in order, with nothing lost or reordered.
     assert_eq!(

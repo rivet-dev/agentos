@@ -392,7 +392,26 @@ impl AgentOs {
 
             // 3. Subscribe to events BEFORE CreateVm so the `ready` lifecycle event cannot be missed.
             let mut events = transport.subscribe_wire_events();
-            let create_vm_config = serialize_create_vm_config_for_sidecar(&config)?;
+            // A large root filesystem makes the config megabytes of JSON.
+            // Building it is CPU work that would hold one of the caller's
+            // async workers and stall every other VM's I/O on that runtime.
+            let create_vm_config = {
+                let config = Arc::clone(&config);
+                tokio::task::spawn_blocking(move || {
+                    let create_vm_config = serialize_create_vm_config_for_sidecar(&config)?;
+                    serde_json::to_string(&create_vm_config).map_err(|error| {
+                        ClientError::Sidecar(format!(
+                            "failed to serialize create VM config: {error}"
+                        ))
+                    })
+                })
+                .await
+                .map_err(|error| {
+                    ClientError::Sidecar(format!(
+                        "create VM config serialization task failed: {error}"
+                    ))
+                })??
+            };
             if let Some(callback) = config.sidecar_js_bridge_callback.clone() {
                 let _ = session_js_bridge_callbacks().insert_sync(session_key.clone(), callback);
                 transport.register_wire_callback(
@@ -411,11 +430,7 @@ impl AgentOs {
                     wire_session_ownership(&connection_id, &session_id),
                     wire::RequestPayload::CreateVmRequest(wire::CreateVmRequest {
                         runtime: wire::GuestRuntimeKind::JavaScript,
-                        config: serde_json::to_string(&create_vm_config).map_err(|error| {
-                            ClientError::Sidecar(format!(
-                                "failed to serialize create VM config: {error}"
-                            ))
-                        })?,
+                        config: create_vm_config,
                     }),
                 )
                 .await?

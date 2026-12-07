@@ -12796,7 +12796,7 @@ impl KernelVm<MountTable> {
     /// Complete trusted root bootstrap and activate the guest-visible
     /// read-only mount policy in one kernel-owned transition.
     pub fn finish_root_filesystem_bootstrap(&mut self) -> KernelResult<()> {
-        let read_only = match self.root_filesystem_mut() {
+        let read_only = match self.root_filesystem() {
             Some(root) => root.is_read_only_mode(),
             None => return Ok(()),
         };
@@ -12807,7 +12807,14 @@ impl KernelVm<MountTable> {
                 .remount("/", "remount,ro")
                 .map_err(KernelError::from)?;
         }
-        self.root_filesystem_mut()
+        // Remounting read-only and finishing bootstrap change mode flags, not
+        // bytes or inodes, so keep the usage census. Rebuilding it walks the
+        // whole root, and the next operator call (VM configure) runs on the
+        // protocol router that serves every other VM.
+        self.filesystem
+            .inner_mut()
+            .inner_mut()
+            .root_virtual_filesystem_mut::<RootFileSystem>()
             .expect("root filesystem remained available across remount")
             .finish_bootstrap();
         Ok(())
@@ -14157,6 +14164,36 @@ mod tests {
                 .code(),
             "EROFS"
         );
+    }
+
+    #[test]
+    fn finishing_root_bootstrap_keeps_the_filesystem_usage_census() {
+        for mode in [RootFilesystemMode::Ephemeral, RootFilesystemMode::ReadOnly] {
+            let root = RootFileSystem::from_descriptor(RootFilesystemDescriptor {
+                mode,
+                disable_default_base_layer: true,
+                lowers: Vec::new(),
+                bootstrap_entries: vec![FilesystemEntry::file("/data/a", b"a".to_vec())],
+            })
+            .expect("build root");
+            let mut config = KernelVmConfig::new("vm-bootstrap-census");
+            config.permissions = Permissions::allow_all();
+            let mut kernel = KernelVm::new(MountTable::new(root), config);
+            let measured = kernel.filesystem_usage().expect("measure root usage");
+
+            kernel
+                .finish_root_filesystem_bootstrap()
+                .expect("finish root bootstrap");
+
+            // Rebuilding the census walks the whole root, so a mode-only
+            // transition must keep it.
+            let cached = kernel
+                .filesystem_usage_cache
+                .clone()
+                .expect("bootstrap finish kept the usage census");
+            assert_eq!(cached.total_bytes, measured.total_bytes, "{mode:?}");
+            assert_eq!(cached.inode_count, measured.inode_count, "{mode:?}");
+        }
     }
 
     #[test]

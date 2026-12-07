@@ -1315,6 +1315,38 @@ fn create_javascript_vm(
     cwd: &Path,
 ) {
     let mut events = Vec::new();
+    let (connection_id, session_id) = open_session(stdin, control, codec, &mut events);
+    send_request(
+        stdin,
+        codec,
+        wire_request(
+            3,
+            wire_session(&connection_id, &session_id),
+            javascript_vm_request(cwd),
+        ),
+    );
+    match recv_response(control, codec, 3, &mut events).payload {
+        ResponsePayload::VmCreatedResponse(_) => {}
+        other => panic!("unexpected create-vm response: {other:?}"),
+    }
+}
+
+fn javascript_vm_request(cwd: &Path) -> RequestPayload {
+    RequestPayload::CreateVmRequest(CreateVmRequest::legacy_test_config(
+        GuestRuntimeKind::JavaScript,
+        HashMap::from([(String::from("cwd"), cwd.to_string_lossy().into_owned())]),
+        root_filesystem_descriptor(),
+        Some(wire_permissions_allow_all()),
+    ))
+}
+
+/// Authenticate (request 1) and open a session (request 2).
+fn open_session(
+    stdin: &mut ChildStdin,
+    control: &mut UnixStream,
+    codec: &WireFrameCodec,
+    events: &mut Vec<EventPayload>,
+) -> (String, String) {
     send_request(
         stdin,
         codec,
@@ -1329,7 +1361,7 @@ fn create_javascript_vm(
             }),
         ),
     );
-    let connection_id = match recv_response(control, codec, 1, &mut events).payload {
+    let connection_id = match recv_response(control, codec, 1, events).payload {
         ResponsePayload::AuthenticatedResponse(response) => response.connection_id,
         other => panic!("unexpected authenticate response: {other:?}"),
     };
@@ -1347,28 +1379,61 @@ fn create_javascript_vm(
             }),
         ),
     );
-    let session_id = match recv_response(control, codec, 2, &mut events).payload {
+    let session_id = match recv_response(control, codec, 2, events).payload {
         ResponsePayload::SessionOpenedResponse(response) => response.session_id,
         other => panic!("unexpected open-session response: {other:?}"),
     };
+    (connection_id, session_id)
+}
+
+/// The router decodes CreateVm configs on a control-plane worker. A config
+/// that fails to decode still gets its typed rejection, and the session keeps
+/// creating VMs afterwards.
+#[test]
+fn invalid_create_vm_config_is_rejected_and_the_session_keeps_creating_vms() {
+    let cwd = temp_dir("stdio-binary-invalid-create-cwd");
+    let codec = WireFrameCodec::default();
+    let (mut child, mut stdin, _stdout, mut control) = spawn_sidecar_binary();
+    let mut events = Vec::new();
+    let (connection_id, session_id) = open_session(&mut stdin, &mut control, &codec, &mut events);
+
     send_request(
-        stdin,
-        codec,
+        &mut stdin,
+        &codec,
         wire_request(
             3,
             wire_session(&connection_id, &session_id),
-            RequestPayload::CreateVmRequest(CreateVmRequest::legacy_test_config(
-                GuestRuntimeKind::JavaScript,
-                HashMap::from([(String::from("cwd"), cwd.to_string_lossy().into_owned())]),
-                root_filesystem_descriptor(),
-                Some(wire_permissions_allow_all()),
-            )),
+            RequestPayload::CreateVmRequest(CreateVmRequest {
+                runtime: GuestRuntimeKind::JavaScript,
+                config: String::from("{not json"),
+            }),
         ),
     );
-    match recv_response(control, codec, 3, &mut events).payload {
+    match recv_response(&mut control, &codec, 3, &mut events).payload {
+        ResponsePayload::RejectedResponse(rejected) => assert!(
+            rejected.message.contains("invalid create VM config JSON"),
+            "unexpected rejection: {rejected:?}"
+        ),
+        other => panic!("invalid config should be rejected, got {other:?}"),
+    }
+
+    send_request(
+        &mut stdin,
+        &codec,
+        wire_request(
+            4,
+            wire_session(&connection_id, &session_id),
+            javascript_vm_request(&cwd),
+        ),
+    );
+    match recv_response(&mut control, &codec, 4, &mut events).payload {
         ResponsePayload::VmCreatedResponse(_) => {}
         other => panic!("unexpected create-vm response: {other:?}"),
     }
+
+    send_shutdown(&mut control, &codec, "invalid create config test complete");
+    let status = child.wait().expect("wait for sidecar child");
+    assert!(status.success(), "sidecar binary exited with {status}");
 }
 
 #[test]
