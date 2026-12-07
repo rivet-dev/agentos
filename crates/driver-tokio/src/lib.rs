@@ -28,6 +28,7 @@ pub mod capability;
 pub mod executor;
 pub mod fairness;
 pub mod metrics;
+pub mod precise_timer;
 pub mod readiness;
 pub mod supervision;
 
@@ -1401,7 +1402,15 @@ pub struct DriverHandle {
     admission_closed: Arc<tokio::sync::Notify>,
     next_vm_generation: Arc<AtomicU64>,
     default_owner: TaskOwner,
+    precise_timer: Arc<OnceLock<PreciseTimerSlot>>,
 }
+
+/// Process-wide precise timer, started on first use. `None` records a start
+/// failure that was already logged; waits then use Tokio's millisecond timer.
+#[cfg(target_os = "linux")]
+type PreciseTimerSlot = Option<Arc<precise_timer::PreciseTimer>>;
+#[cfg(not(target_os = "linux"))]
+type PreciseTimerSlot = ();
 
 /// A generation-scoped view of the process driver.
 ///
@@ -1418,6 +1427,32 @@ impl DriverHandle {
 
     pub fn tokio_handle(&self) -> &tokio::runtime::Handle {
         &self.handle
+    }
+
+    /// Wait until `deadline` with sub-millisecond precision.
+    ///
+    /// Use this for guest-visible sleeps and timeouts, which must track native
+    /// Linux. `tokio::time::sleep` rounds every deadline up to a whole
+    /// millisecond tick, so a 1 ms wait takes about 2 ms. Internal deadlines
+    /// that tolerate that should keep using Tokio's timer. See
+    /// [`precise_timer`] for the mechanism and its bounds.
+    pub fn sleep_until_precise(&self, deadline: Instant) -> precise_timer::PreciseSleep {
+        #[cfg(target_os = "linux")]
+        {
+            let slot = self.precise_timer.get_or_init(|| {
+                precise_timer::PreciseTimer::start(self)
+                    .map_err(|error| {
+                        eprintln!(
+                            "ERR_AGENTOS_PRECISE_TIMER_UNAVAILABLE: {error}; guest sleeps and timeouts use the millisecond Tokio timer"
+                        );
+                    })
+                    .ok()
+            });
+            if let Some(timer) = slot {
+                return precise_timer::PreciseSleep::precise(Arc::clone(timer), deadline);
+            }
+        }
+        precise_timer::PreciseSleep::fallback(deadline)
     }
 
     pub fn blocking(&self) -> &BlockingExecutor {
@@ -1602,6 +1637,7 @@ impl DriverHandle {
             admission_closed: Arc::new(tokio::sync::Notify::new()),
             next_vm_generation: Arc::clone(&self.next_vm_generation),
             default_owner: self.default_owner.clone(),
+            precise_timer: Arc::clone(&self.precise_timer),
         }
     }
 
@@ -1885,6 +1921,7 @@ impl TokioDriver {
             admission_closed: Arc::new(tokio::sync::Notify::new()),
             next_vm_generation: Arc::new(AtomicU64::new(0)),
             default_owner: TaskOwner::Process,
+            precise_timer: Arc::new(OnceLock::new()),
         };
         Ok(Self {
             config,

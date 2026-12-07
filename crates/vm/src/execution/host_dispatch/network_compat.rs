@@ -348,7 +348,7 @@ async fn wait_for_posix_poll_change(
     wait_handle: agentos_vm_kernel::poll::PollWaitHandle,
     observed: u64,
     managed_read_notifies: Vec<Arc<tokio::sync::Notify>>,
-    deadline: Option<Instant>,
+    deadline: Option<agentos_driver_tokio::precise_timer::PreciseSleep>,
 ) {
     // The global process-event broker is intentionally absent. It wakes the
     // owner pump, and a poll waiting on it can consume its own published wake.
@@ -356,11 +356,10 @@ async fn wait_for_posix_poll_change(
     tokio::pin!(managed_read_ready);
     match deadline {
         Some(deadline) => {
-            let delay = deadline.saturating_duration_since(Instant::now());
             tokio::select! {
                 _ = wait_handle.wait_for_change_async(observed) => {}
                 _ = &mut managed_read_ready => {}
-                _ = tokio::time::sleep(delay) => {}
+                _ = deadline => {}
             }
         }
         None => {
@@ -677,6 +676,8 @@ pub(in crate::execution) fn service_deferred_posix_poll(
         }
     };
     let task_wake_lane = wake_lane.clone();
+    // Guest poll timeouts track native Linux, not Tokio's millisecond ticks.
+    let deadline = deadline.map(|deadline| runtime.sleep_until_precise(deadline));
     let wake_task = runtime.spawn(agentos_driver_tokio::TaskClass::Vm, async move {
         wait_for_posix_poll_change(wait_handle, observed, managed_read_notifies, deadline).await;
         task_wake_lane.publish().await;

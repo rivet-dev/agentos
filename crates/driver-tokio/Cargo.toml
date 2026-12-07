@@ -9,3 +9,7 @@ description = "Process-owned agentOS Tokio driver and bounded blocking executor"
 [dependencies]
 agentos-resource-accounting = { workspace = true }
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "net"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Safe timerfd wrappers for the precise guest timer (the crate forbids unsafe).
+rustix = { version = "1", default-features = false, features = ["std", "time"] }

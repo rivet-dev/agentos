@@ -244,14 +244,16 @@ pub(in crate::execution) fn service_deferred_kernel_poll(
             .map_err(VmError::from);
     }
 
-    let deadline = poll.deadline;
+    // Guest poll timeouts track native Linux, not Tokio's millisecond ticks.
+    let deadline = poll
+        .deadline
+        .map(|deadline| runtime.sleep_until_precise(deadline));
     let wake_task = runtime.spawn(agentos_driver_tokio::TaskClass::Vm, async move {
         match deadline {
             Some(deadline) => {
-                let delay = deadline.saturating_duration_since(Instant::now());
                 tokio::select! {
                     _ = wait_handle.wait_for_change_async(observed) => {}
-                    _ = tokio::time::sleep(delay) => {}
+                    _ = deadline => {}
                 }
             }
             None => {

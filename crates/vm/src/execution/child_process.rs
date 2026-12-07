@@ -11861,9 +11861,9 @@ where
                         deadline,
                     ))
                 }
-                HostOperation::Clock(ClockOperation::Sleep { duration_ms }) => {
+                HostOperation::Clock(ClockOperation::Sleep { duration_ns }) => {
                     let deadline =
-                        match host_dispatch::checked_deferred_guest_wait_deadline(*duration_ms) {
+                        match host_dispatch::checked_deferred_guest_sleep_deadline(*duration_ns) {
                             Ok(deadline) => deadline,
                             Err(error) => {
                                 reply.fail(error).map_err(VmError::from)?;
