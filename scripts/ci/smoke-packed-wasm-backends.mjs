@@ -43,6 +43,16 @@ if (
 		`platform package is missing agentos-sidecar: ${platformPackageDir}`,
 	);
 }
+// The packed core package ships default software, not loose WASM command
+// binaries, so NodeRuntime takes the guest `sh` from this checkout's build.
+const commandsDir =
+	process.env.AGENTOS_WASM_COMMANDS_DIR ??
+	join(repositoryRoot, "toolchain/target/wasm32-wasip1/release/commands");
+if (!existsSync(join(commandsDir, "sh"))) {
+	throw new Error(
+		`WASM commands are missing sh: ${commandsDir}; run \`make -C toolchain pr-commands\``,
+	);
+}
 const scratch = mkdtempSync(join(tmpdir(), "agentos-packed-wasm-"));
 try {
 	const packedPackages = [pack(sidecarDir)];
@@ -118,7 +128,7 @@ for (const backend of backends) {
 `,
 	);
 
-	const runnerEnv = { ...process.env };
+	const runnerEnv = { ...process.env, AGENTOS_WASM_COMMANDS_DIR: commandsDir };
 	delete runnerEnv.AGENTOS_SIDECAR_BIN;
 	if (sidecarBin) {
 		runnerEnv.AGENTOS_SIDECAR_BIN = sidecarBin;
