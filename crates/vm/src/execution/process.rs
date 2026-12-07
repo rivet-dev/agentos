@@ -1019,8 +1019,8 @@ impl ActiveProcess {
         timeout: Duration,
     ) -> Result<Option<PolledExecutionEvent>, VmError> {
         self.apply_runtime_controls()?;
-        if let Some(event) = self.take_pending_runtime_exit_event() {
-            return Ok(Some(PolledExecutionEvent::unreserved(event)));
+        if self.pending_runtime_exit.is_some() {
+            return self.try_poll_output_before_runtime_exit();
         }
         if let Some(event) = self.execution.poll_adapter_event_leased() {
             return event;
@@ -1070,9 +1070,59 @@ impl ActiveProcess {
         &mut self,
     ) -> Result<Option<PolledExecutionEvent>, VmError> {
         self.apply_runtime_controls()?;
-        if let Some(event) = self.take_pending_runtime_exit_event() {
-            return Ok(Some(PolledExecutionEvent::unreserved(event)));
+        if self.pending_runtime_exit.is_some() {
+            return self.try_poll_output_before_runtime_exit();
         }
+        self.try_poll_queued_execution_event()
+    }
+
+    /// A terminating signal records its exit status as soon as the executor
+    /// is told to shut down, but output the executor already accepted is
+    /// already written, like bytes in a pipe whose writer gets SIGKILL. Surface
+    /// that output first so it precedes the exit on the ordered process lane.
+    ///
+    /// Only already-queued events are drained, one per call, from the
+    /// executor's existing bounded queues; nothing new is buffered. Calls the
+    /// killed guest was still waiting on are dropped, which settles their
+    /// replies with `ECANCELED` exactly as removing the process did. The
+    /// executor's own terminal event ends the drain: the signal status wins.
+    fn try_poll_output_before_runtime_exit(
+        &mut self,
+    ) -> Result<Option<PolledExecutionEvent>, VmError> {
+        for _ in 0..self.pending_execution_event_count_limit.max(1) {
+            let polled = match self.try_poll_queued_execution_event() {
+                Ok(Some(polled)) => polled,
+                // A terminated executor closing its channel ends the stream.
+                Ok(None) | Err(VmError::ExecutionEventChannelClosed { .. }) => break,
+                Err(error) => return Err(error),
+            };
+            match polled.event() {
+                ActiveExecutionEvent::Stdout(_)
+                | ActiveExecutionEvent::Stderr(_)
+                | ActiveExecutionEvent::RoutedStdout(_)
+                | ActiveExecutionEvent::RoutedStderr(_)
+                | ActiveExecutionEvent::Common(
+                    ExecutionEvent::Output { .. } | ExecutionEvent::Warning(_),
+                ) => {
+                    // The held exit is not visible to the pump's queued-work
+                    // checks; rearm the coalesced process wake so it is
+                    // surfaced once this output is consumed.
+                    self.process_event_notify.notify_one();
+                    return Ok(Some(polled));
+                }
+                ActiveExecutionEvent::Exited(_)
+                | ActiveExecutionEvent::Common(
+                    ExecutionEvent::Exited(_) | ExecutionEvent::RuntimeFault(_),
+                ) => break,
+                _ => drop(polled),
+            }
+        }
+        Ok(self
+            .take_pending_runtime_exit_event()
+            .map(PolledExecutionEvent::unreserved))
+    }
+
+    fn try_poll_queued_execution_event(&mut self) -> Result<Option<PolledExecutionEvent>, VmError> {
         if let Some(event) = self.execution.poll_adapter_event_leased() {
             return event;
         }
@@ -3816,6 +3866,156 @@ mod typed_direct_error_tests {
             denied.details.as_ref().expect("errno details")["path"],
             "/private/config"
         );
+    }
+}
+
+#[cfg(test)]
+mod signal_exit_output_order_tests {
+    use super::*;
+    use agentos_vm_kernel::kernel::KernelVmConfig;
+    use agentos_vm_kernel::mount_table::MountTable;
+    use agentos_vm_kernel::permissions::Permissions;
+    use agentos_vm_kernel::vfs::MemoryFileSystem;
+
+    fn queue_executor_event(process: &ActiveProcess, event: ActiveExecutionEvent) {
+        let ActiveExecution::HostFunction(execution) = &process.execution else {
+            unreachable!("host_function execution")
+        };
+        let bytes = event.retained_bytes();
+        assert!(execution.vm_pending_event_bytes_budget.try_reserve(bytes));
+        execution
+            .pending_event_bytes
+            .fetch_add(bytes, Ordering::AcqRel);
+        execution.pending_events.lock().unwrap().push_back(event);
+    }
+
+    /// Consume the coalesced process wake, reporting whether one was armed.
+    fn take_process_wake(process: &ActiveProcess) -> bool {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let notified = process.process_event_notify.notified();
+        let mut notified = std::pin::pin!(notified);
+        notified
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready()
+    }
+
+    /// Output the executor accepted before a terminating signal is already
+    /// written, like bytes in a pipe when the writer gets SIGKILL. The process
+    /// lane must surface all of it before the signal exit, in write order.
+    #[test]
+    fn signal_exit_follows_output_the_executor_already_queued() {
+        use libc::SIGKILL;
+
+        for signal in [SIGTERM, SIGKILL] {
+            let mut config = KernelVmConfig::new("vm-signal-exit-output-order");
+            config.permissions = Permissions::allow_all();
+            let mut kernel = SidecarKernel::new(MountTable::new(MemoryFileSystem::new()), config);
+            let handle = kernel
+                .create_virtual_process(
+                    EXECUTION_DRIVER_NAME,
+                    EXECUTION_DRIVER_NAME,
+                    JAVASCRIPT_COMMAND,
+                    Vec::new(),
+                    Default::default(),
+                )
+                .expect("create process");
+            let pid = handle.pid();
+            let driver = agentos_driver_tokio::TokioDriver::process(&Default::default())
+                .expect("test driver");
+            let mut process = ActiveProcess::new(
+                pid,
+                handle,
+                driver.handle(),
+                Default::default(),
+                agentos_sidecar_protocol::config::DEFAULT_MAX_PROCESS_EVENTS,
+                GuestRuntimeKind::JavaScript,
+                ActiveExecution::HostFunction(HostFunctionExecution::default()),
+            );
+
+            queue_executor_event(&process, ActiveExecutionEvent::Stdout(b"out-1\n".to_vec()));
+            queue_executor_event(&process, ActiveExecutionEvent::Stderr(b"err-1\n".to_vec()));
+            // A host call the killed guest was still waiting on must not run
+            // or reorder the output around it.
+            let (reply, _receiver) = crate::executor::backend::direct_host_reply_channel(
+                crate::executor::backend::HostCallIdentity {
+                    generation: 0,
+                    pid,
+                    call_id: 1,
+                },
+                1024,
+            )
+            .expect("reply channel");
+            queue_executor_event(
+                &process,
+                ActiveExecutionEvent::HostRpcRequest(ExecutionHostCall {
+                    request: HostRpcRequest {
+                        id: 1,
+                        method: "fs.readFileSync".to_owned(),
+                        args: vec![json!("/never-serviced")],
+                        raw_bytes_args: Default::default(),
+                    },
+                    reply,
+                }),
+            );
+            queue_executor_event(&process, ActiveExecutionEvent::Stdout(b"out-2\n".to_vec()));
+
+            kernel
+                .kill_process(EXECUTION_DRIVER_NAME, pid, signal)
+                .expect("deliver terminating signal");
+
+            assert!(take_process_wake(&process), "signal wakes the process pump");
+
+            let mut delivered = Vec::new();
+            for _ in 0..16 {
+                let event = process
+                    .try_poll_execution_event()
+                    .expect("poll process lane")
+                    .expect("lane ends with the signal exit")
+                    .into_event();
+                let exited = matches!(event, ActiveExecutionEvent::Exited(_));
+                // Nothing else wakes the pump for a held exit, so each output
+                // drained ahead of it must rearm the wake.
+                assert_eq!(
+                    take_process_wake(&process),
+                    !exited,
+                    "rearm after {event:?}"
+                );
+                delivered.push(match event {
+                    ActiveExecutionEvent::Stdout(bytes) => {
+                        format!("stdout:{}", String::from_utf8_lossy(&bytes))
+                    }
+                    ActiveExecutionEvent::Stderr(bytes) => {
+                        format!("stderr:{}", String::from_utf8_lossy(&bytes))
+                    }
+                    ActiveExecutionEvent::Exited(code) => format!("exit:{code}"),
+                    other => panic!("unexpected event after signal {signal}: {other:?}"),
+                });
+                if exited {
+                    break;
+                }
+            }
+            assert_eq!(
+                delivered,
+                vec![
+                    "stdout:out-1\n".to_owned(),
+                    "stderr:err-1\n".to_owned(),
+                    "stdout:out-2\n".to_owned(),
+                    format!("exit:{}", 128 + signal),
+                ],
+                "signal {signal}"
+            );
+            assert_eq!(process.exit_signal, Some(signal));
+            assert!(process
+                .try_poll_execution_event()
+                .expect("drained lane")
+                .is_none());
+
+            process.kernel_handle.finish_signaled(signal, false);
+            kernel.waitpid(pid).expect("reap process");
+        }
     }
 }
 
