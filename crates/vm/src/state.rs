@@ -1291,6 +1291,9 @@ impl SharedEventSink {
 pub(crate) struct SharedBridge<B> {
     pub(crate) inner: Arc<Mutex<B>>,
     pub(crate) permissions: Arc<Mutex<BTreeMap<String, PermissionsPolicy>>>,
+    /// Per VM, the endpoint that skips the network policy (`networkExemptEndpoint`).
+    pub(crate) network_exempt_endpoints:
+        Arc<Mutex<BTreeMap<String, vm_config::NetworkExemptEndpoint>>>,
     #[cfg(test)]
     pub(crate) set_vm_permissions_history: Arc<Mutex<Vec<(String, PermissionsPolicy)>>>,
     #[cfg(test)]
@@ -1304,6 +1307,7 @@ impl<B> Clone for SharedBridge<B> {
         Self {
             inner: Arc::clone(&self.inner),
             permissions: Arc::clone(&self.permissions),
+            network_exempt_endpoints: Arc::clone(&self.network_exempt_endpoints),
             #[cfg(test)]
             set_vm_permissions_history: Arc::clone(&self.set_vm_permissions_history),
             #[cfg(test)]

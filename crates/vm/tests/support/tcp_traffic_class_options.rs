@@ -71,6 +71,7 @@ fn managed_traffic_class_domains_types_and_failure_atomicity() {
             "traffic-class-test".into(),
             serde_json::from_value(json!({"network":"deny"})).unwrap(),
         )]))),
+        network_exempt_endpoints: Default::default(),
         set_vm_permissions_history: Default::default(),
         set_vm_permissions_outcomes: Default::default(),
         emit_lifecycle_outcomes: Default::default(),

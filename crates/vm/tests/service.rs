@@ -477,7 +477,7 @@ mod service {
         use std::collections::{BTreeMap, HashMap};
         use std::fs;
         use std::io::{Read, Write};
-        use std::net::{SocketAddr, TcpListener, UdpSocket};
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
         use std::os::unix::fs::PermissionsExt;
         use std::path::{Path, PathBuf};
         use std::process::Command;
@@ -23944,6 +23944,343 @@ await new Promise(() => {});
             }
         }
 
+        /// A non-loopback address in a restricted range that reaches this
+        /// machine: one of its own private addresses when it has one, and
+        /// otherwise the unspecified address, which Linux routes to loopback.
+        fn restricted_host_address() -> IpAddr {
+            let local = std::net::UdpSocket::bind("0.0.0.0:0")
+                .and_then(|socket| {
+                    // Connecting a UDP socket sends nothing. It only selects
+                    // the source address used to reach a private network.
+                    socket.connect("10.255.255.255:9")?;
+                    socket.local_addr()
+                })
+                .map(|address| address.ip())
+                .ok()
+                .filter(|ip| {
+                    agentos_vm_kernel::network_policy::restricted_non_loopback_ip_range(*ip)
+                        .is_some()
+                });
+            local.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        }
+
+        /// Starts a host server that greets every connection, and returns its
+        /// port. The greeting is a whole HTTP response, so a guest can read it
+        /// over a raw socket and with `fetch`.
+        fn serve_host_greeting(address: IpAddr) -> u16 {
+            let bind = if address.is_unspecified() {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                address
+            };
+            let listener = TcpListener::bind((bind, 0)).expect("bind host greeting server");
+            let port = listener.local_addr().expect("host server address").port();
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    let _ = stream.read(&mut [0_u8; 1024]);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 19\r\nconnection: close\r\n\r\n\
+                          hello from the host",
+                    );
+                }
+            });
+            port
+        }
+
+        /// Runs a guest in a new VM whose network is denied, with the given
+        /// exempt endpoint and DNS overrides. The guest looks up each name,
+        /// then reaches each target over a raw socket and with `fetch`, and its
+        /// report lines are returned.
+        fn probe_network_denied_vm(
+            exempt: Option<(&str, u16)>,
+            dns_overrides: &[(&str, IpAddr)],
+            lookups: &[&str],
+            connects: &[(&str, u16)],
+        ) -> String {
+            assert_node_available();
+
+            let mut sidecar = create_test_sidecar();
+            let (connection_id, session_id) =
+                authenticate_and_open_session(&mut sidecar).expect("authenticate and open session");
+            let legacy_request = CreateVmRequest::legacy_test_config(
+                GuestRuntimeKind::JavaScript,
+                Default::default(),
+                Default::default(),
+                Some(PermissionsPolicy::allow_all()),
+            );
+            let mut config: agentos_vm_config::CreateVmConfig =
+                serde_json::from_str(&legacy_request.config).expect("decode test VM config");
+            config
+                .permissions
+                .as_mut()
+                .expect("test VM permissions")
+                .network = Some(agentos_vm_config::PatternPermissionScope::Mode(
+                agentos_vm_config::PermissionMode::Deny,
+            ));
+            config.network_exempt_endpoint =
+                exempt.map(|(host, port)| agentos_vm_config::NetworkExemptEndpoint {
+                    host: host.to_owned(),
+                    port,
+                });
+            config.dns = Some(agentos_vm_config::VmDnsConfig {
+                name_servers: Vec::new(),
+                overrides: dns_overrides
+                    .iter()
+                    .map(|(name, address)| ((*name).to_owned(), vec![address.to_string()]))
+                    .collect(),
+            });
+            let response = sidecar
+                .dispatch_blocking(request(
+                    3,
+                    OwnershipScope::session(&connection_id, &session_id),
+                    RequestPayload::CreateVm(CreateVmRequest::json_config(
+                        GuestRuntimeKind::JavaScript,
+                        config,
+                    )),
+                ))
+                .expect("create network-denied vm");
+            let vm_id = created_vm_id(response).expect("network-denied vm id");
+
+            let cwd = temp_dir("agentos-vm-network-exempt-endpoint-cwd");
+            write_fixture(
+                &cwd.join("entry.mjs"),
+                r#"
+import dns from "node:dns/promises";
+import net from "node:net";
+
+function connect(host, port) {
+  return new Promise((resolve) => {
+    let data = "";
+    let socket;
+    try {
+      socket = net.connect({ host, port });
+    } catch (error) {
+      resolve(`error ${error.code}`);
+      return;
+    }
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk) => {
+      data += chunk;
+    });
+    socket.on("end", () => resolve(`ok ${data.split("\r\n").at(-1)}`));
+    socket.on("error", (error) => resolve(`error ${error.code}`));
+  });
+}
+
+for (const name of JSON.parse(process.env.LOOKUPS)) {
+  const result = await dns.lookup(name).then(
+    (answer) => `ok ${answer.address}`,
+    (error) => `error ${error.code}`,
+  );
+  console.log(`LOOKUP ${name} ${result}`);
+}
+for (const [host, port] of JSON.parse(process.env.CONNECTS)) {
+  console.log(`CONNECT ${host}:${port} ${await connect(host, port)}`);
+  const fetched = await fetch(`http://${host}:${port}/`).then(
+    async (response) => `ok ${await response.text()}`,
+    (error) => `error ${error.cause?.code ?? error.code}`,
+  );
+  console.log(`FETCH ${host}:${port} ${fetched}`);
+}
+process.exit(0);
+"#,
+            );
+            let (stdout, stderr, exit_code) = run_javascript_entry_with_env(
+                &mut sidecar,
+                &vm_id,
+                &cwd,
+                "proc-network-probe",
+                BTreeMap::from([
+                    (
+                        String::from("LOOKUPS"),
+                        serde_json::to_string(lookups).expect("encode lookups"),
+                    ),
+                    (
+                        String::from("CONNECTS"),
+                        serde_json::to_string(connects).expect("encode connects"),
+                    ),
+                ]),
+            );
+            assert_eq!(exit_code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+            stdout
+        }
+
+        fn a_vm_reaches_the_exempt_private_address_under_network_deny() {
+            let address = restricted_host_address();
+            let host = address.to_string();
+            let port = serve_host_greeting(address);
+
+            let by_address =
+                probe_network_denied_vm(Some((&host, port)), &[], &[], &[(&host, port)]);
+            assert!(
+                by_address.contains(&format!("CONNECT {host}:{port} ok hello from the host")),
+                "the exempt address must be reached, got {by_address:?}"
+            );
+            assert!(
+                by_address.contains(&format!("FETCH {host}:{port} ok hello from the host")),
+                "fetch must reach the exempt address, got {by_address:?}"
+            );
+
+            // A name that resolves to the private address is exempt as well,
+            // for its lookup and for the connect.
+            let by_name = probe_network_denied_vm(
+                Some(("Engine.Internal", port)),
+                &[("engine.internal", address)],
+                &["engine.internal"],
+                &[("engine.internal", port)],
+            );
+            assert!(
+                by_name.contains(&format!("LOOKUP engine.internal ok {host}")),
+                "the exempt host must resolve, got {by_name:?}"
+            );
+            assert!(
+                by_name.contains(&format!(
+                    "CONNECT engine.internal:{port} ok hello from the host"
+                )),
+                "the exempt name must be reached, got {by_name:?}"
+            );
+            assert!(
+                by_name.contains(&format!(
+                    "FETCH engine.internal:{port} ok hello from the host"
+                )),
+                "fetch must reach the exempt name, got {by_name:?}"
+            );
+        }
+
+        fn another_port_on_the_exempt_host_is_refused() {
+            let address = restricted_host_address();
+            let host = address.to_string();
+            let exempt_port = serve_host_greeting(address);
+            let other_port = serve_host_greeting(address);
+
+            let stdout = probe_network_denied_vm(
+                Some((&host, exempt_port)),
+                &[],
+                &[],
+                &[(&host, other_port), (&host, exempt_port)],
+            );
+            assert!(
+                stdout.contains(&format!("CONNECT {host}:{other_port} error EACCES")),
+                "another port on the exempt host must be refused, got {stdout:?}"
+            );
+            assert!(
+                stdout.contains(&format!("FETCH {host}:{other_port} error")),
+                "fetch to another port on the exempt host must fail, got {stdout:?}"
+            );
+            assert!(
+                stdout.contains(&format!(
+                    "CONNECT {host}:{exempt_port} ok hello from the host"
+                )),
+                "the exempt port must still be reached, got {stdout:?}"
+            );
+        }
+
+        fn another_private_address_is_refused() {
+            let address = restricted_host_address();
+            let host = address.to_string();
+            let port = serve_host_greeting(address);
+            let other = if host.starts_with("192.168.") {
+                "10.255.255.1"
+            } else {
+                "192.168.255.1"
+            };
+
+            let stdout = probe_network_denied_vm(
+                Some((&host, port)),
+                &[("other.internal", other.parse().expect("other address"))],
+                &["other.internal"],
+                &[(other, port), ("other.internal", port)],
+            );
+            assert!(
+                stdout.contains("LOOKUP other.internal error EACCES"),
+                "another host must not resolve, got {stdout:?}"
+            );
+            assert!(
+                stdout.contains(&format!("CONNECT {other}:{port} error EACCES")),
+                "another private address must be refused, got {stdout:?}"
+            );
+            assert!(
+                stdout.contains(&format!("FETCH {other}:{port} error")),
+                "fetch to another private address must fail, got {stdout:?}"
+            );
+            assert!(
+                stdout.contains(&format!("CONNECT other.internal:{port} error EACCES")),
+                "a name for another private address must be refused, got {stdout:?}"
+            );
+        }
+
+        fn an_exempt_loopback_endpoint_reaches_the_host() {
+            let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            let exempt_port = serve_host_greeting(loopback);
+            let other_port = serve_host_greeting(loopback);
+
+            let stdout = probe_network_denied_vm(
+                Some(("127.0.0.1", exempt_port)),
+                &[],
+                &[],
+                &[("127.0.0.1", exempt_port), ("127.0.0.1", other_port)],
+            );
+            assert!(
+                stdout.contains(&format!(
+                    "CONNECT 127.0.0.1:{exempt_port} ok hello from the host"
+                )),
+                "the exempt loopback endpoint must reach the host, got {stdout:?}"
+            );
+            assert!(
+                stdout.contains(&format!(
+                    "FETCH 127.0.0.1:{exempt_port} ok hello from the host"
+                )),
+                "fetch must reach the exempt loopback endpoint, got {stdout:?}"
+            );
+            assert!(
+                stdout.contains(&format!(
+                    "CONNECT 127.0.0.1:{other_port} error ECONNREFUSED"
+                )),
+                "another host loopback port must stay unreachable, got {stdout:?}"
+            );
+        }
+
+        fn with_no_exempt_endpoint_nothing_changes() {
+            let address = restricted_host_address();
+            let host = address.to_string();
+            let port = serve_host_greeting(address);
+            let loopback_port = serve_host_greeting(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+            let stdout = probe_network_denied_vm(
+                None,
+                &[("engine.internal", address)],
+                &["engine.internal"],
+                &[
+                    (&host, port),
+                    ("engine.internal", port),
+                    ("127.0.0.1", loopback_port),
+                ],
+            );
+            assert!(
+                stdout.contains("LOOKUP engine.internal error EACCES"),
+                "a lookup must stay denied, got {stdout:?}"
+            );
+            assert!(
+                stdout.contains(&format!("CONNECT {host}:{port} error EACCES")),
+                "a private address must stay refused, got {stdout:?}"
+            );
+            assert!(
+                stdout.contains(&format!("FETCH {host}:{port} error")),
+                "fetch to a private address must stay refused, got {stdout:?}"
+            );
+            assert!(
+                stdout.contains(&format!("CONNECT engine.internal:{port} error EACCES")),
+                "a name for a private address must stay refused, got {stdout:?}"
+            );
+            assert!(
+                stdout.contains(&format!(
+                    "CONNECT 127.0.0.1:{loopback_port} error ECONNREFUSED"
+                )),
+                "a host loopback port must stay unreachable, got {stdout:?}"
+            );
+        }
+
         fn javascript_http_server_listens_on_string_ports() {
             assert_node_available();
 
@@ -29095,6 +29432,31 @@ try {
         }
 
         #[test]
+        fn aae_a_vm_reaches_the_exempt_private_address_under_network_deny() {
+            run_isolated_service_test("network-exempt-private-address");
+        }
+
+        #[test]
+        fn aae_another_port_on_the_exempt_host_is_refused() {
+            run_isolated_service_test("network-exempt-other-port");
+        }
+
+        #[test]
+        fn aae_another_private_address_is_refused() {
+            run_isolated_service_test("network-exempt-other-address");
+        }
+
+        #[test]
+        fn aae_an_exempt_loopback_endpoint_reaches_the_host() {
+            run_isolated_service_test("network-exempt-loopback");
+        }
+
+        #[test]
+        fn aae_with_no_exempt_endpoint_nothing_changes() {
+            run_isolated_service_test("network-exempt-none");
+        }
+
+        #[test]
         fn aae_javascript_http_server_listens_on_string_ports() {
             run_isolated_service_test("http-listen-string-port");
         }
@@ -29330,6 +29692,21 @@ try {
                 }
                 "vm-fetch-kernel-tcp-success" => {
                     vm_fetch_reaches_javascript_http_server_over_kernel_tcp();
+                }
+                "network-exempt-private-address" => {
+                    a_vm_reaches_the_exempt_private_address_under_network_deny();
+                }
+                "network-exempt-other-port" => {
+                    another_port_on_the_exempt_host_is_refused();
+                }
+                "network-exempt-other-address" => {
+                    another_private_address_is_refused();
+                }
+                "network-exempt-loopback" => {
+                    an_exempt_loopback_endpoint_reaches_the_host();
+                }
+                "network-exempt-none" => {
+                    with_no_exempt_endpoint_nothing_changes();
                 }
                 "http-listen-string-port" => {
                     javascript_http_server_listens_on_string_ports();

@@ -881,6 +881,7 @@ impl<B> SharedBridge<B> {
         Self {
             inner: Arc::new(Mutex::new(bridge)),
             permissions: Arc::new(Mutex::new(BTreeMap::new())),
+            network_exempt_endpoints: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(test)]
             set_vm_permissions_outcomes: Arc::new(Mutex::new(VecDeque::new())),
             #[cfg(test)]
@@ -1063,6 +1064,9 @@ where
         vm_id: &str,
         request: &NetworkAccessRequest,
     ) -> PermissionDecision {
+        if self.is_network_exempt_resource(vm_id, request.op, &request.resource) {
+            return PermissionDecision::allow();
+        }
         if let Some(decision) = self.static_permission_decision(
             vm_id,
             network_permission_capability(request.op),
@@ -1128,6 +1132,9 @@ where
         requested_resource: &str,
         resolved_resources: &[String],
     ) -> Result<(), VmError> {
+        if self.is_network_exempt_resource(vm_id, op, requested_resource) {
+            return Ok(());
+        }
         let capability = network_permission_capability(op);
         let permissions = self
             .permissions
@@ -1253,6 +1260,7 @@ where
     }
 
     pub(crate) fn clear_vm_permissions(&self, vm_id: &str) -> Result<(), VmError> {
+        self.set_vm_network_exempt_endpoint(vm_id, None)?;
         let mut stored = self.permissions.lock().map_err(|_| {
             VmError::Bridge(String::from(
                 "native sidecar permission policy lock poisoned",
@@ -1260,6 +1268,66 @@ where
         })?;
         stored.remove(vm_id);
         Ok(())
+    }
+
+    /// Stores the VM's `networkExemptEndpoint`, or forgets it.
+    pub(crate) fn set_vm_network_exempt_endpoint(
+        &self,
+        vm_id: &str,
+        endpoint: Option<&agentos_vm_config::NetworkExemptEndpoint>,
+    ) -> Result<(), VmError> {
+        let mut stored = self.network_exempt_endpoints.lock().map_err(|_| {
+            VmError::Bridge(String::from(
+                "native sidecar network exempt endpoint lock poisoned",
+            ))
+        })?;
+        match endpoint {
+            Some(endpoint) => stored.insert(vm_id.to_owned(), endpoint.clone()),
+            None => stored.remove(vm_id),
+        };
+        Ok(())
+    }
+
+    /// Whether an outbound TCP connect to `host` and `port` is the VM's exempt
+    /// endpoint. A poisoned lock exempts nothing.
+    pub(crate) fn is_network_exempt_tcp(&self, vm_id: &str, host: &str, port: u16) -> bool {
+        self.network_exempt_endpoints.lock().is_ok_and(|stored| {
+            stored
+                .get(vm_id)
+                .is_some_and(|endpoint| endpoint.matches_tcp(host, port))
+        })
+    }
+
+    /// Whether `host` is the host of the VM's exempt endpoint.
+    pub(crate) fn is_network_exempt_host(&self, vm_id: &str, host: &str) -> bool {
+        self.network_exempt_endpoints.lock().is_ok_and(|stored| {
+            stored
+                .get(vm_id)
+                .is_some_and(|endpoint| endpoint.matches_host(host))
+        })
+    }
+
+    /// Whether a permission request names the exempt endpoint: an outbound
+    /// connect to its `tcp://host:port`, or a lookup of its `dns://host`.
+    fn is_network_exempt_resource(
+        &self,
+        vm_id: &str,
+        op: NetworkOperation,
+        resource: &str,
+    ) -> bool {
+        match op {
+            NetworkOperation::Http => resource
+                .strip_prefix("tcp://")
+                .and_then(|target| target.rsplit_once(':'))
+                .is_some_and(|(host, port)| {
+                    port.parse()
+                        .is_ok_and(|port| self.is_network_exempt_tcp(vm_id, host, port))
+                }),
+            NetworkOperation::Dns => resource
+                .strip_prefix("dns://")
+                .is_some_and(|host| self.is_network_exempt_host(vm_id, host)),
+            NetworkOperation::Fetch | NetworkOperation::Listen => false,
+        }
     }
 
     pub(crate) fn filesystem_unrestricted(&self, vm_id: &str) -> bool {

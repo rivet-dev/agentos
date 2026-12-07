@@ -1763,6 +1763,10 @@ where
             .collect();
         self.bridge
             .set_vm_permissions(&vm_id, &permissions_policy)?;
+        self.bridge.set_vm_network_exempt_endpoint(
+            &vm_id,
+            create_config.network_exempt_endpoint.as_ref(),
+        )?;
         let permissions = bridge_permissions(self.bridge.clone(), &vm_id);
         let mut guest_env = filter_env(
             &vm_id,
@@ -2907,6 +2911,10 @@ where
         fs::create_dir_all(&host_cwd)
             .map_err(|error| VmError::Io(format!("failed to create VM cwd: {error}")))?;
         bridge.set_vm_permissions(&vm_id, &permissions_policy)?;
+        bridge.set_vm_network_exempt_endpoint(
+            &vm_id,
+            create_config.network_exempt_endpoint.as_ref(),
+        )?;
         let permissions = bridge_permissions(bridge.clone(), &vm_id);
         let configured_env = create_vm_environment(&create_config)?;
         let mut guest_env = filter_env(&vm_id, &configured_env, &permissions);

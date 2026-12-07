@@ -629,6 +629,13 @@ export const agentOsOptionFieldSchemas = {
 		.strict()
 		.optional(),
 	loopbackExemptPorts: z.array(z.number().int().min(0).max(65535)).optional(),
+	networkExemptEndpoint: z
+		.object({
+			host: z.string().min(1),
+			port: z.number().int().min(1).max(65535),
+		})
+		.strict()
+		.optional(),
 	allowedNodeBuiltins: stringArray.optional(),
 	wasmBackend: z.enum(["v8", "wasmtime", "wasmtime-threads"]).optional(),
 	defaultsProfile: z.enum(["agent_os", "secure"]).optional(),

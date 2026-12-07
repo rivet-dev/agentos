@@ -87,6 +87,13 @@ pub struct CreateVmConfig {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub loopback_exempt_ports: Vec<u16>,
+    #[serde(
+        default,
+        rename = "networkExemptEndpoint",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional)]
+    pub network_exempt_endpoint: Option<NetworkExemptEndpoint>,
     #[serde(default, rename = "jsRuntime", skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub js_runtime: Option<JsRuntimeConfig>,
@@ -120,6 +127,9 @@ impl CreateVmConfig {
             std::mem::take(&mut self.loopback_exempt_ports),
             "loopbackExemptPorts",
         )?;
+        if let Some(endpoint) = self.network_exempt_endpoint.as_mut() {
+            endpoint.normalize()?;
+        }
         if let Some(allowed) = self
             .js_runtime
             .as_mut()
@@ -135,6 +145,9 @@ impl CreateVmConfig {
 
     pub fn validate(&self, max_frame_bytes: usize) -> Result<(), VmConfigError> {
         validate_loopback_exempt_ports(&self.loopback_exempt_ports, "loopbackExemptPorts")?;
+        if let Some(endpoint) = &self.network_exempt_endpoint {
+            endpoint.validate()?;
+        }
         if let Some(cwd) = self.cwd.as_deref() {
             validate_guest_path("cwd", cwd)?;
         }
@@ -222,6 +235,68 @@ fn validate_loopback_exempt_ports(values: &[u16], field: &str) -> Result<(), VmC
         )));
     }
     Ok(())
+}
+
+/// The one host and port a VM always reaches over outbound TCP. A connect to
+/// exactly this endpoint, and a DNS lookup of its host, skip the network
+/// permission check and the restricted address ranges. A loopback host reaches
+/// the machine's own loopback, as a loopback-exempt port does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "../../../packages/core/src/generated/")]
+pub struct NetworkExemptEndpoint {
+    /// An IP address or a DNS name.
+    pub host: String,
+    pub port: u16,
+}
+
+impl NetworkExemptEndpoint {
+    /// Stores the host in the form `matches_host` compares against.
+    pub fn normalize(&mut self) -> Result<(), VmConfigError> {
+        self.validate()?;
+        self.host = canonical_network_host(&self.host);
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), VmConfigError> {
+        let host = canonical_network_host(&self.host);
+        if host.is_empty()
+            || host.len() > MAX_NETWORK_EXEMPT_HOST_BYTES
+            || host.contains(|character: char| character.is_whitespace() || character == '/')
+        {
+            return Err(VmConfigError::new(
+                "networkExemptEndpoint.host must be an IP address or a DNS name",
+            ));
+        }
+        if self.port == 0 {
+            return Err(VmConfigError::new(
+                "networkExemptEndpoint.port must be from 1 through 65535",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether `host` names this endpoint's host. Names compare without case
+    /// and IP addresses by value.
+    pub fn matches_host(&self, host: &str) -> bool {
+        canonical_network_host(host) == canonical_network_host(&self.host)
+    }
+
+    /// Whether an outbound TCP connect to `host` and `port` is this endpoint.
+    pub fn matches_tcp(&self, host: &str, port: u16) -> bool {
+        port == self.port && self.matches_host(host)
+    }
+}
+
+/// The longest DNS name.
+const MAX_NETWORK_EXEMPT_HOST_BYTES: usize = 253;
+
+fn canonical_network_host(host: &str) -> String {
+    let host = host.trim().trim_matches(['[', ']']);
+    match host.parse::<std::net::IpAddr>() {
+        Ok(address) => address.to_string(),
+        Err(_) => host.trim_end_matches('.').to_ascii_lowercase(),
+    }
 }
 
 /// Transport used by the VM-scoped SQLite substrate.
@@ -1928,6 +2003,54 @@ mod tests {
             config.js_runtime.unwrap().allowed_builtins,
             Some(vec!["fs".into(), "path".into()])
         );
+    }
+
+    #[test]
+    fn network_exempt_endpoint_matches_one_host_and_port() {
+        let mut config = CreateVmConfig {
+            network_exempt_endpoint: Some(NetworkExemptEndpoint {
+                host: "Engine.Internal.".into(),
+                port: 6420,
+            }),
+            ..CreateVmConfig::default()
+        };
+        config.normalize().expect("normalize endpoint");
+        let endpoint = config.network_exempt_endpoint.clone().unwrap();
+        assert_eq!(endpoint.host, "engine.internal");
+        assert!(endpoint.matches_tcp("ENGINE.internal", 6420));
+        assert!(!endpoint.matches_tcp("engine.internal", 6421));
+        assert!(!endpoint.matches_tcp("other.internal", 6420));
+        assert!(!endpoint.matches_host("sub.engine.internal"));
+
+        let address = NetworkExemptEndpoint {
+            host: "[0:0:0:0:0:0:0:1]".into(),
+            port: 80,
+        };
+        assert!(address.matches_tcp("::1", 80));
+        assert!(!address.matches_tcp("127.0.0.1", 80));
+
+        let encoded = serde_json::to_string(&config).expect("encode config");
+        assert!(
+            encoded.contains(r#""networkExemptEndpoint":{"host":"engine.internal","port":6420}"#)
+        );
+        assert_eq!(
+            serde_json::from_str::<CreateVmConfig>(&encoded).expect("decode config"),
+            config
+        );
+
+        for (host, port) in [("", 80), ("a b", 80), ("http://engine", 80), ("engine", 0)] {
+            let mut invalid = CreateVmConfig {
+                network_exempt_endpoint: Some(NetworkExemptEndpoint {
+                    host: host.into(),
+                    port,
+                }),
+                ..CreateVmConfig::default()
+            };
+            assert!(
+                invalid.normalize().is_err() && invalid.validate(usize::MAX).is_err(),
+                "{host:?}:{port} must be refused"
+            );
+        }
     }
 
     #[test]
