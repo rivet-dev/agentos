@@ -603,6 +603,10 @@ function deliverChildProcessEventInner(child, sessionId, type, data) {
 			// Publish stdout/stderr EOF before exit/close. Retained readable buffers
 			// and the owning stream consumer preserve bytes and complete reduction;
 			// this task boundary does not fence arbitrary asynchronous user work.
+			// EOF retires each pipe's liveness like Node's stream handle, even
+			// while its bytes still wait for a consumer.
+			releaseChildStdioHandle(child.stdout);
+			releaseChildStdioHandle(child.stderr);
 			child.stdout.emit("end");
 			child.stderr.emit("end");
 			const publishExit = () => {
@@ -1026,6 +1030,50 @@ function createOutputAsyncIterator(stream) {
 		},
 	};
 }
+// Node keeps a parent's event loop alive through three independent libuv
+// handles per child: the process handle (`child.ref()`/`unref()`), each piped
+// stdout/stderr until it reads EOF, and the IPC channel until it disconnects
+// (`child.channel.ref()`/`unref()`). Mirror each as its own active handle so
+// unref'ing one leaves the others' liveness intact, as in Node.
+function retainChildStdioHandle(child, stream, name) {
+	if (typeof _registerHandle !== "function" || child._sessionId == null) return;
+	const id = `child-${name}:${child._sessionId}`;
+	_registerHandle(id, `child_process ${name} pipe`);
+	stream._livenessHandleId = id;
+}
+function releaseChildStdioHandle(stream) {
+	const id = stream?._livenessHandleId;
+	if (!id) return;
+	stream._livenessHandleId = null;
+	if (typeof _unregisterHandle === "function") _unregisterHandle(id);
+}
+// The parent's `child.channel`, like Node's internal Control: ref'd while
+// connected unless the caller explicitly unrefs it.
+class ChildProcessIpcControl {
+	#handleId;
+	#refed = false;
+	#closed = false;
+	constructor(sessionId) {
+		this.#handleId = `child-ipc:${sessionId}`;
+		this.ref();
+	}
+	ref() {
+		if (this.#closed || this.#refed || typeof _registerHandle !== "function")
+			return;
+		_registerHandle(this.#handleId, "child_process IPC channel");
+		this.#refed = true;
+	}
+	unref() {
+		if (!this.#refed) return;
+		this.#refed = false;
+		if (typeof _unregisterHandle === "function")
+			_unregisterHandle(this.#handleId);
+	}
+	_close() {
+		this.unref();
+		this.#closed = true;
+	}
+}
 var _nextChildPid = 1e3;
 var ChildProcess = class {
 	_listeners = {};
@@ -1228,6 +1276,7 @@ var ChildProcess = class {
 				this.readable = false;
 				this._ended = true;
 				this.destroyed = true;
+				releaseChildStdioHandle(this);
 				this.emit("close");
 				return this;
 			},
@@ -1330,6 +1379,7 @@ var ChildProcess = class {
 				this.readable = false;
 				this._ended = true;
 				this.destroyed = true;
+				releaseChildStdioHandle(this);
 				this.emit("close");
 				return this;
 			},
@@ -1888,6 +1938,8 @@ function spawn(command, args, options) {
 					if (!child.emit("error", error)) throw error;
 				}),
 				close: bindAsyncContextFrame(child[kAsyncContextFrame], () => {
+					child.channel?._close();
+					child.channel = null;
 					if (!child._ipcDisconnectEmitted) {
 						child.connected = false;
 						child._ipcDisconnectEmitted = true;
@@ -1895,6 +1947,16 @@ function spawn(command, args, options) {
 					}
 				}),
 			});
+		}
+		if (child._ipcChannel && !child._ipcChannel.closed)
+			child.channel = new ChildProcessIpcControl(sessionId);
+		for (const [index, name] of [
+			[1, "stdout"],
+			[2, "stderr"],
+		] as const) {
+			const mode = stdio[index];
+			if (mode == null || mode === "pipe" || mode === "overlapped")
+				retainChildStdioHandle(child, child[name], name);
 		}
 		if (typeof _registerHandle === "function") {
 			child._handleId = `child:${sessionId}`;
