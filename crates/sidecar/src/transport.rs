@@ -17,7 +17,8 @@ use agentos_vm::request_operations::{
 use agentos_vm::service::{CompletedExtensionRequest, VmOutputFailure};
 use agentos_vm::service::{CompletedRequest, PreparedMembershipCommit, PreparedRequest};
 use agentos_vm::vm::{
-    CompletedCreateVm, CompletedDisposeVm, DisposeVmPlan, PreparedCreateVm, PreparedDisposeVm,
+    CompletedCreateVm, CompletedDisposeVm, CreateVmConfigDecoder, DecodedCreateVmConfig,
+    DisposeVmPlan, PreparedCreateVm, PreparedDisposeVm,
 };
 use agentos_vm::wire::{
     self, AuthenticatedResponse, OwnershipScope, ProtocolCodecError, ProtocolFrame, RequestFrame,
@@ -192,6 +193,11 @@ enum DetachedRequestCompletion {
 #[allow(clippy::large_enum_variant)] // one short-lived completion per detached request; boxing adds an allocation per request
 enum DetachedRequestResult {
     Generic(Result<CompletedRequest, VmError>),
+    /// A CreateVm config was decoded off the router; admission is next.
+    CreateDecoded {
+        compat_request: agentos_vm::protocol::RequestFrame,
+        decoded: Result<DecodedCreateVmConfig, VmError>,
+    },
     Create(Result<CompletedCreateVm<LocalBridge>, VmError>),
     DisposeDrained {
         plan: DisposeVmPlan<LocalBridge>,
@@ -3790,10 +3796,8 @@ fn route_frame(
                 publish_rejection_frame(write_tx, ProtocolFrame::ResponseFrame(dispatch.response))?;
                 return Ok(());
             }
-            let class = extension_request_class(
-                &ProtocolFrame::RequestFrame(request.clone()),
-                sidecar.extension_routes(),
-            );
+            // Classify by reference: a CreateVm frame can carry megabytes of config.
+            let class = request_extension_class(&request, sidecar.extension_routes());
             let (operation, progress_request, output_reservation) = if class
                 == ExtensionRequestClass::Progress
             {
@@ -3983,49 +3987,34 @@ fn route_frame(
                 });
             } else {
                 if matches!(request.payload, RequestPayload::CreateVmRequest(_)) {
+                    // The config JSON can be megabytes (a large root
+                    // filesystem). Move it out of the frame so the router
+                    // never copies it, and decode it on a control-plane
+                    // worker: decoding here would stall every other VM's
+                    // requests and events. Admission resumes on the router
+                    // in `finish_request` once the config is decoded.
+                    let mut request = request;
+                    let RequestPayload::CreateVmRequest(create) = &mut request.payload else {
+                        unreachable!("matched CreateVm request payload")
+                    };
+                    let config = std::mem::take(&mut create.config);
                     let compat_request =
                         wire::request_frame_to_compat(request.clone()).map_err(|error| {
                             VmError::InvalidState(format!(
                                 "invalid generated CreateVm request: {error}"
                             ))
                         })?;
-                    let agentos_vm::protocol::RequestPayload::CreateVm(payload) =
-                        compat_request.payload.clone()
-                    else {
-                        unreachable!("wire CreateVm converted to a different compatibility route")
-                    };
                     let operation = operation.expect("CreateVm request has operation admission");
-                    let prepared = match sidecar.prepare_create_vm(&compat_request, payload) {
-                        Ok(prepared) => prepared,
-                        Err(error) => {
-                            let dispatch =
-                                sidecar.reject_wire_request_error(request.clone(), &error)?;
-                            schedule_dispatch_output(
-                                dispatch,
-                                class,
-                                Some(operation),
-                                progress_request,
-                                output_reservation,
-                                true,
-                                write_tx,
-                                output_tasks,
-                                active_sessions,
-                                active_connections,
-                            )?;
-                            flush_sidecar_requests(sidecar, write_tx, output_tasks)?;
-                            return Ok(());
-                        }
-                    };
-                    schedule_prepared_create_vm(
-                        prepared,
+                    schedule_create_vm_config_decode(
+                        sidecar.create_vm_config_decoder(),
+                        config,
+                        compat_request,
                         request,
                         operation,
-                        ownership_coordinator.clone(),
                         output_reservation,
                         request_completion_tx,
                         request_tasks,
                     );
-                    flush_sidecar_requests(sidecar, write_tx, output_tasks)?;
                     return Ok(());
                 }
 
@@ -4349,6 +4338,46 @@ fn schedule_prepared_request(
         if request_completion_tx.send(completion).await.is_err() {
             tracing::error!(
                 "ERR_AGENTOS_REQUEST_COMPLETION_CLOSED: protocol router stopped before generic completion could be reported"
+            );
+        }
+    });
+}
+
+/// Decode a CreateVm config on a control-plane worker, then hand the request
+/// back to the router through the completion channel for admission.
+#[allow(clippy::too_many_arguments)]
+fn schedule_create_vm_config_decode(
+    decoder: CreateVmConfigDecoder,
+    config: String,
+    compat_request: agentos_vm::protocol::RequestFrame,
+    request: RequestFrame,
+    operation: RequestOperation,
+    output_reservation: ProtocolReservation,
+    request_completion_tx: &Sender<DetachedRequestCompletion>,
+    request_tasks: &mut JoinSet<()>,
+) {
+    let request_completion_tx = request_completion_tx.clone();
+    request_tasks.spawn_local(async move {
+        let cancellation = operation.cancellation();
+        let decoded = tokio::select! {
+            decoded = decoder.decode(config) => decoded,
+            reason = cancellation.cancelled() => Err(VmError::InvalidState(format!(
+                "ERR_AGENTOS_REQUEST_CANCELLED: CreateVm was cancelled while its config was decoded: {reason:?}"
+            ))),
+        };
+        let completion = DetachedRequestCompletion::Request(DetachedRealRequestCompletion {
+            request,
+            operation,
+            coordinator_permit: None,
+            output_reservation,
+            result: DetachedRequestResult::CreateDecoded {
+                compat_request,
+                decoded,
+            },
+        });
+        if request_completion_tx.send(completion).await.is_err() {
+            tracing::error!(
+                "ERR_AGENTOS_REQUEST_COMPLETION_CLOSED: protocol router stopped before a CreateVm config decode could be reported"
             );
         }
     });
@@ -4732,6 +4761,35 @@ fn finish_request(
             true,
             false,
         ),
+        DetachedRequestResult::CreateDecoded {
+            compat_request,
+            decoded,
+        } => {
+            let agentos_vm::protocol::RequestPayload::CreateVm(payload) =
+                compat_request.payload.clone()
+            else {
+                unreachable!("wire CreateVm converted to a different compatibility route")
+            };
+            match sidecar.prepare_decoded_create_vm(&compat_request, payload, decoded) {
+                Ok(prepared) => {
+                    schedule_prepared_create_vm(
+                        prepared,
+                        request,
+                        operation,
+                        ownership_coordinator.clone(),
+                        output_reservation,
+                        request_completion_tx,
+                        request_tasks,
+                    );
+                    return Ok(());
+                }
+                Err(error) => (
+                    sidecar.reject_wire_request_error(request.clone(), &error)?,
+                    true,
+                    false,
+                ),
+            }
+        }
         DetachedRequestResult::Create(result) => match result
             .and_then(|completed| sidecar.complete_create_vm(completed))
             .and_then(agentos_vm::service::wire_dispatch_result)
@@ -5735,6 +5793,13 @@ fn extension_request_class(
     let ProtocolFrame::RequestFrame(request) = frame else {
         return ExtensionRequestClass::Ordinary;
     };
+    request_extension_class(request, extensions)
+}
+
+fn request_extension_class(
+    request: &RequestFrame,
+    extensions: &BTreeMap<String, Arc<dyn Extension>>,
+) -> ExtensionRequestClass {
     let RequestPayload::ExtEnvelope(envelope) = &request.payload else {
         return ExtensionRequestClass::Ordinary;
     };
