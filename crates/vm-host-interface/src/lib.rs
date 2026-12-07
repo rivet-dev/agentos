@@ -700,7 +700,13 @@ mod tests {
 
         let load_group = find_group("_loadFile");
         assert_eq!(load_group.convention, BridgeCallConvention::SyncPromise);
-        assert_eq!(load_group.argument_types, vec!["path: string"]);
+        // The executor reads module source in bounded ranged chunks
+        // (`path, offset, maxBytes`); the single-argument form remains valid.
+        assert_eq!(
+            load_group.argument_types,
+            vec!["path: string", "offset?: number", "maxBytes?: number"]
+        );
+        assert_eq!(load_group.return_type, "string | Uint8Array | null");
         assert_eq!(load_group.names, vec!["_loadFile", "_loadFileSync"]);
 
         let format_group = find_group("_moduleFormat");

@@ -8354,6 +8354,122 @@ mod prepared_request_tests {
         );
     }
 
+    /// `_loadFile(path, offset, maxBytes)` is the executor's bounded module
+    /// source read. It must honor the offset, cap each reply at `maxBytes`,
+    /// return an empty chunk at EOF, and reject chunks above 64 KiB.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ranged_load_file_reads_bounded_module_source_chunks() {
+        use crate::executor::backend::{
+            DirectHostReplyHandle, DirectHostReplyTarget, HostCallIdentity, HostCallReply,
+            HostServiceError,
+        };
+        #[derive(Default)]
+        struct Replies(Mutex<Vec<Result<HostCallReply, HostServiceError>>>);
+        impl DirectHostReplyTarget for Replies {
+            fn claim(&self, _: u64) -> Result<bool, HostServiceError> {
+                Ok(true)
+            }
+            fn respond(
+                &self,
+                _: u64,
+                _: bool,
+                reply: Result<HostCallReply, HostServiceError>,
+            ) -> Result<(), HostServiceError> {
+                self.0.lock().unwrap().push(reply);
+                Ok(())
+            }
+        }
+        let mut sidecar = test_sidecar();
+        let vm_id = create_test_vms(&mut sidecar, 1).await.remove(0);
+        let process_id = "ranged-load-process";
+        insert_bound_resident_cleanup_fixture(
+            &mut sidecar,
+            &vm_id,
+            "ranged-load",
+            process_id,
+            true,
+            false,
+            None,
+        );
+        let source = b"module.exports = 'ranged source';".to_vec();
+        let module_path = "/tmp/ranged-module.js";
+        sidecar
+            .vms
+            .get_mut(&vm_id)
+            .unwrap()
+            .kernel
+            .write_file(module_path, source.clone())
+            .expect("write module source");
+        let vm = sidecar.vms.handle(&vm_id).expect("VM handle");
+        let (generation, pid) = vm
+            .try_read("get live process identity", |vm| {
+                (vm.generation, vm.active_processes[process_id].kernel_pid)
+            })
+            .unwrap();
+
+        let cases = [
+            (0_u64, 6_u64),
+            (7, 64 * 1024),
+            (source.len() as u64, 6),
+            (0, 64 * 1024 + 1),
+        ];
+        for (index, (offset, max_bytes)) in cases.into_iter().enumerate() {
+            let call_id = index as u64 + 1;
+            let replies = Arc::new(Replies::default());
+            let reply = DirectHostReplyHandle::new(
+                HostCallIdentity {
+                    generation,
+                    pid,
+                    call_id,
+                },
+                replies.clone(),
+                128 * 1024,
+            )
+            .unwrap();
+            // usize::MAX marks the binary-reply convention, as the executor sets it.
+            let raw_bytes_args = std::collections::HashMap::from([(usize::MAX, Vec::new())]);
+            sidecar
+                .prepare_owned_host_rpc(
+                    &vm_id,
+                    process_id,
+                    &[],
+                    vm.clone(),
+                    ExecutionHostCall {
+                        request: crate::executor::HostRpcRequest {
+                            id: call_id,
+                            method: "_loadFile".to_owned(),
+                            args: vec![
+                                serde_json::json!(module_path),
+                                serde_json::json!(offset),
+                                serde_json::json!(max_bytes),
+                            ],
+                            raw_bytes_args,
+                        },
+                        reply,
+                    },
+                )
+                .await
+                .expect("settle ranged load");
+            let mut replies = replies.0.lock().unwrap();
+            assert_eq!(replies.len(), 1, "one reply for call {call_id}");
+            let reply = replies.pop().unwrap();
+            if max_bytes > 64 * 1024 {
+                assert_eq!(reply.expect_err("oversized chunk").code, "E2BIG");
+                continue;
+            }
+            let start = (offset as usize).min(source.len());
+            let end = (start + max_bytes as usize).min(source.len());
+            match reply.expect("ranged load succeeds") {
+                HostCallReply::Raw(bytes) => assert_eq!(
+                    bytes,
+                    source[start..end],
+                    "offset {offset} maxBytes {max_bytes}"
+                ),
+                other => panic!("ranged load must reply with raw bytes, got {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn request_completion_transfers_extension_ownership_to_detached_children() {
         let mut sidecar = test_sidecar();
