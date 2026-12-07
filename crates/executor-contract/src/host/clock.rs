@@ -23,7 +23,9 @@ pub enum ClockOperation {
     /// Interruptible guest sleep. The sidecar owns its timer and settles the
     /// adapter's direct reply lane when the deadline or a signal wins.
     Sleep {
-        duration_ms: u64,
+        /// Nanoseconds, so sub-millisecond `nanosleep`/`poll_oneoff`
+        /// requests neither truncate nor round up to a whole millisecond.
+        duration_ns: u64,
     },
     RealIntervalGet,
     RealIntervalSet {

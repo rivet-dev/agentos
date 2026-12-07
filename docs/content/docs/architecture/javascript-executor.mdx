@@ -27,6 +27,13 @@ VM and subsystem shares it. Socket readers and writers, listeners, UDP, TLS,
 HTTP/2, DNS, timers, protocol work, and lightweight VM supervisors are async
 tasks scheduled on those workers.
 
+Guest-visible deadlines, such as WASM `nanosleep` and other WASI clock waits,
+`poll` timeouts, and `setTimeout`, do not use Tokio's timer, which rounds every
+deadline up to a whole millisecond. They share one process-wide
+`CLOCK_MONOTONIC` timerfd registered with the same runtime and armed for the
+earliest pending deadline, so a 1 ms guest sleep takes about as long as it does
+on Linux. Internal sidecar timeouts keep Tokio's timer.
+
 A Tokio task is not a dedicated thread. It is a future that may be polled by
 different runtime workers over its lifetime. A sidecar may have thousands of
 admitted handle tasks without creating thousands of OS threads.

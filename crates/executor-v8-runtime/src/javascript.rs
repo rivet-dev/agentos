@@ -1220,9 +1220,10 @@ impl TimerWheel {
             ready: Notify::new(),
         });
         let worker = Arc::clone(&wheel);
+        let timer_runtime = runtime.clone();
         runtime
             .spawn(agentos_driver_tokio::TaskClass::Timer, async move {
-                worker.run().await
+                worker.run(timer_runtime).await
             })
             .map_err(|error| {
                 javascript_timer_error(
@@ -1289,7 +1290,7 @@ impl TimerWheel {
         Self::compact_heap_if_needed(&mut state);
     }
 
-    async fn run(&self) {
+    async fn run(&self, runtime: DriverHandle) {
         loop {
             // Create the notification future before reading the heap so a
             // concurrently inserted earlier deadline cannot be lost.
@@ -1301,8 +1302,10 @@ impl TimerWheel {
                 .map(|Reverse((deadline, _))| *deadline);
             match next_deadline {
                 Some(deadline) if deadline > Instant::now() => {
+                    // Tokio's timer rounds up to whole milliseconds, which made
+                    // setTimeout(1) fire after about 2 ms instead of Node's ~1 ms.
                     tokio::select! {
-                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
+                        _ = runtime.sleep_until_precise(deadline) => {}
                         _ = notified => continue,
                     }
                 }

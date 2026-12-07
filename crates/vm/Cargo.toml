@@ -276,6 +276,10 @@ name = "guest_identity"
 required-features = ["runtime"]
 
 [[test]]
+name = "guest_sleep_precision"
+required-features = ["runtime", "wasm-v8"]
+
+[[test]]
 name = "host_dir"
 required-features = ["runtime"]
 

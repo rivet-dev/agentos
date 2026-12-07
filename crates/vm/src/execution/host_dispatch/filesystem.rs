@@ -2577,7 +2577,9 @@ mod tests {
             }),
             HostOperation::Filesystem(FilesystemOperation::DuplicateMin { fd: 0, min_fd: 3 }),
             HostOperation::Filesystem(FilesystemOperation::DescriptorFdFlags { fd: 0 }),
-            HostOperation::Clock(ClockOperation::Sleep { duration_ms: 1 }),
+            HostOperation::Clock(ClockOperation::Sleep {
+                duration_ns: 1_000_000,
+            }),
             HostOperation::Terminal(TerminalOperation::OpenPty),
             HostOperation::Signal(SignalOperation::Pending),
         ] {

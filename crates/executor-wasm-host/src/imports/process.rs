@@ -1474,7 +1474,7 @@ async fn record_lock<C: WasmGuest>(caller: &mut C, params: &[Val]) -> i32 {
             }
             return ERRNO_TIMEDOUT;
         }
-        let wait_status = simple_call(caller, "process.sleep", vec![json!(1)]).await;
+        let wait_status = simple_call(caller, "process.sleep", vec![json!(NANOS_PER_MILLI)]).await;
         if wait_status != SUCCESS {
             cancel_record_lock_wait(caller).await;
             return wait_status;
@@ -1787,8 +1787,18 @@ async fn sleep<C: WasmGuest>(caller: &mut C, params: &[Val]) -> i32 {
     let Ok(milliseconds) = i32_arg(params, 0) else {
         return ERRNO_INVAL;
     };
-    simple_call(caller, "process.sleep", vec![json!(milliseconds)]).await
+    // `process.sleep` takes nanoseconds; this ABI import takes milliseconds.
+    simple_call(
+        caller,
+        "process.sleep",
+        vec![json!(
+            u64::from(milliseconds).saturating_mul(NANOS_PER_MILLI)
+        )],
+    )
+    .await
 }
+
+const NANOS_PER_MILLI: u64 = 1_000_000;
 
 fn has_signal_trampoline<C: WasmGuest>(caller: &mut C) -> bool {
     caller.has_signal_trampoline()

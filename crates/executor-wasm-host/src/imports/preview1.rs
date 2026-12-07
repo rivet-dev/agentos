@@ -321,6 +321,27 @@ async fn clock_value<C: WasmGuest>(caller: &mut C, params: &[Val], resolution: b
     }
 }
 
+/// `__WASI_SUBCLOCKFLAGS_SUBSCRIPTION_CLOCK_ABSTIME`.
+const SUBCLOCKFLAGS_ABSTIME: u16 = 1;
+
+/// Current value of a guest clock in nanoseconds, or a WASI errno.
+async fn current_clock_ns<C: WasmGuest>(caller: &mut C, clock: u32) -> Result<u64, i32> {
+    match call(
+        caller,
+        "process.clock_time",
+        vec![json!(clock), json!("1"), Value::Null],
+        HashMap::new(),
+    )
+    .await
+    {
+        Ok(reply) => {
+            let value = json_reply(reply).map_err(|_| ERRNO_IO)?;
+            value_u64(&value).ok_or(ERRNO_OVERFLOW)
+        }
+        Err(error) => Err(errno(&error)),
+    }
+}
+
 async fn random_get<C: WasmGuest>(caller: &mut C, params: &[Val]) -> i32 {
     let Ok(pointer) = i32_arg(params, 0) else {
         return ERRNO_FAULT;
@@ -1380,7 +1401,7 @@ async fn poll_oneoff<C: WasmGuest>(caller: &mut C, params: &[Val]) -> i32 {
     }
     let mut interests = Vec::new();
     let mut subscriptions = Vec::with_capacity(count);
-    let mut timeout_ms: Option<u64> = None;
+    let mut timeout_ns: Option<u64> = None;
     for index in 0..count {
         let base = input + (index * 48) as u32;
         let userdata = memory::read_u64(caller, base).unwrap_or(0);
@@ -1389,10 +1410,25 @@ async fn poll_oneoff<C: WasmGuest>(caller: &mut C, params: &[Val]) -> i32 {
             .and_then(|bytes| bytes.first().copied())
             .unwrap_or(255);
         if tag == 0 {
-            let timeout_ns = memory::read_u64(caller, base + 24).unwrap_or(0);
-            timeout_ms = Some(timeout_ms.map_or(timeout_ns / 1_000_000, |prior| {
-                prior.min(timeout_ns / 1_000_000)
-            }));
+            // subscription_clock: id u32 @16, timeout u64 @24, precision u64
+            // @32, flags u16 @40.
+            let timeout = memory::read_u64(caller, base + 24).unwrap_or(0);
+            let flags = memory::read_bytes(caller, base + 40, 2)
+                .ok()
+                .and_then(|bytes| bytes.get(..2).map(|b| u16::from_le_bytes([b[0], b[1]])))
+                .unwrap_or(0);
+            let relative = if flags & SUBCLOCKFLAGS_ABSTIME != 0 {
+                // clock_nanosleep(TIMER_ABSTIME) passes an absolute time on
+                // the subscribed clock; it must not be read as a duration.
+                let clock = memory::read_u32(caller, base + 16).unwrap_or(u32::MAX);
+                match current_clock_ns(caller, clock).await {
+                    Ok(now) => timeout.saturating_sub(now),
+                    Err(error) => return error,
+                }
+            } else {
+                timeout
+            };
+            timeout_ns = Some(timeout_ns.map_or(relative, |prior| prior.min(relative)));
             subscriptions.push((userdata, tag, 0u32));
         } else if tag == 1 || tag == 2 {
             let fd = memory::read_u32(caller, base + 16).unwrap_or(u32::MAX);
@@ -1403,11 +1439,17 @@ async fn poll_oneoff<C: WasmGuest>(caller: &mut C, params: &[Val]) -> i32 {
         }
     }
     let reply = if interests.is_empty() {
-        if let Some(delay) = timeout_ms {
-            simple_call(caller, "process.sleep", vec![json!(delay)]).await;
+        if let Some(delay_ns) = timeout_ns {
+            // Nanoseconds end to end: the sidecar's precise timer gives
+            // sub-millisecond sleeps, and a sub-millisecond request must not
+            // truncate to an immediate return.
+            simple_call(caller, "process.sleep", vec![json!(delay_ns)]).await;
         }
         json!({"fds": []})
     } else {
+        // poll(2) timeouts are whole milliseconds. Round up so a
+        // sub-millisecond clock subscription never returns early.
+        let timeout_ms = timeout_ns.map(|ns| ns.div_ceil(1_000_000));
         match call(
             caller,
             "__kernel_poll",

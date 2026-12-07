@@ -117,6 +117,25 @@ pub(crate) fn checked_deferred_guest_wait_deadline(
         })
 }
 
+/// Deadline for a guest sleep of `duration_ns`, under the same
+/// `guestWaitDurationMs` bound as other deferred waits.
+pub(crate) fn checked_deferred_guest_sleep_deadline(
+    duration_ns: u64,
+) -> Result<Instant, HostServiceError> {
+    const NANOS_PER_MILLI: u64 = 1_000_000;
+    let whole_ms = checked_deferred_guest_wait_deadline(duration_ns / NANOS_PER_MILLI)?;
+    whole_ms
+        .checked_add(Duration::from_nanos(duration_ns % NANOS_PER_MILLI))
+        .ok_or_else(|| {
+            HostServiceError::new("EINVAL", "guest wait deadline exceeds the host clock range")
+                .with_details(json!({
+                    "limitName": "guestWaitDurationMs",
+                    "limit": MAX_DEFERRED_GUEST_WAIT_MS,
+                    "observed": duration_ns.div_ceil(NANOS_PER_MILLI),
+                }))
+        })
+}
+
 trait SidecarHostCapability<Operation> {
     fn requires_claim(operation: &Operation) -> bool;
 
@@ -1637,10 +1656,10 @@ fn decode_host_operation(
             clock: decode_clock(javascript_sync_rpc_arg_u32(&request.args, 0, "clock id")?)?,
         }),
         "process.sleep" => HostOperation::Clock(ClockOperation::Sleep {
-            duration_ms: javascript_sync_rpc_arg_u64(
+            duration_ns: javascript_sync_rpc_arg_u64(
                 &request.args,
                 0,
-                "sleep duration milliseconds",
+                "sleep duration nanoseconds",
             )?,
         }),
         "process.itimer_real" => {
@@ -2675,8 +2694,8 @@ where
             )?;
             Ok(None)
         }
-        HostOperation::Clock(ClockOperation::Sleep { duration_ms }) => {
-            let deadline = match checked_deferred_guest_wait_deadline(duration_ms) {
+        HostOperation::Clock(ClockOperation::Sleep { duration_ns }) => {
+            let deadline = match checked_deferred_guest_sleep_deadline(duration_ns) {
                 Ok(deadline) => deadline,
                 Err(error) => {
                     reply.fail(error).map_err(VmError::from)?;
@@ -2865,13 +2884,16 @@ pub(super) fn service_deferred_guest_wait(
     } else {
         agentos_driver_tokio::TaskClass::Vm
     };
+    // Guest sleeps, waitpid timeouts, and ITIMER_REAL must track native
+    // Linux. Tokio's timer rounds to whole milliseconds and turned a 1 ms
+    // nanosleep into about 2 ms, so these deadlines use the precise timer.
+    let wake_deadline = wake_deadline.map(|deadline| runtime.sleep_until_precise(deadline));
     let wake_task = runtime.spawn(task_class, async move {
         match wake_deadline {
             Some(deadline) => {
-                let delay = deadline.saturating_duration_since(Instant::now());
                 tokio::select! {
                     _ = wait_handle.wait_for_change_async(observed) => {}
-                    _ = tokio::time::sleep(delay) => {}
+                    _ = deadline => {}
                 }
             }
             None => wait_handle.wait_for_change_async(observed).await,
@@ -3546,6 +3568,22 @@ mod tests {
         assert_eq!(details["limitName"], "guestWaitDurationMs");
         assert_eq!(details["limit"], MAX_DEFERRED_GUEST_WAIT_MS);
         assert_eq!(details["observed"], MAX_DEFERRED_GUEST_WAIT_MS + 1);
+    }
+
+    #[test]
+    fn guest_sleep_deadlines_keep_sub_millisecond_durations() {
+        let before = Instant::now();
+        let deadline = checked_deferred_guest_sleep_deadline(100_000).expect("100 us sleep");
+        let requested = deadline.saturating_duration_since(before);
+        assert!(requested >= Duration::from_micros(100), "{requested:?}");
+        assert!(requested < Duration::from_millis(1), "{requested:?}");
+        assert!(
+            checked_deferred_guest_sleep_deadline(MAX_DEFERRED_GUEST_WAIT_MS * 1_000_000).is_ok()
+        );
+        let error =
+            checked_deferred_guest_sleep_deadline((MAX_DEFERRED_GUEST_WAIT_MS + 1) * 1_000_000)
+                .expect_err("duration above the ABI bound must fail");
+        assert_eq!(error.code, "EINVAL");
     }
 
     #[test]
