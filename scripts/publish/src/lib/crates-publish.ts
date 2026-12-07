@@ -183,13 +183,23 @@ function includeStandaloneCrates(repoRoot: string): () => void {
 }
 
 /**
- * Cargo extracts the local overlay into the registry source cache keyed by
- * name and version and never extracts it again. Without this, a second
- * rehearsal at the same version verifies dependents against the previous
- * run's sources.
+ * Clears everything a previous rehearsal at the same version left behind.
+ *
+ * Cargo treats a registry crate's name and version as its identity: it
+ * extracts the local overlay into the registry source cache once and never
+ * again, and it reuses a registry dependency's compiled artifacts whenever its
+ * version matches, without looking at the source. CI keeps `CARGO_HOME` and the
+ * target directory across runs of different branches, so without this purge a
+ * rehearsal verifies dependents against another run's sources or compiled
+ * crates.
  */
-function purgeCachedOverlayCrates(order: readonly string[], version: string): void {
-	const registry = join(process.env.CARGO_HOME ?? join(homedir(), ".cargo"), "registry");
+export function purgeCachedOverlayCrates(
+	order: readonly string[],
+	version: string,
+	targetDir: string,
+	cargoHome: string = process.env.CARGO_HOME ?? join(homedir(), ".cargo"),
+): void {
+	const registry = join(cargoHome, "registry");
 	for (const [kind, suffix] of [
 		["src", ""],
 		["cache", ".crate"],
@@ -205,6 +215,31 @@ function purgeCachedOverlayCrates(order: readonly string[], version: string): vo
 			}
 		}
 	}
+
+	// Fingerprints live in <target>/<profile>/.fingerprint, or one level deeper
+	// under a target triple. Removing a crate's fingerprints forces Cargo to
+	// rebuild it from the freshly packaged source.
+	const names = new Set(order);
+	for (const fingerprints of findFingerprintDirs(targetDir, 3)) {
+		for (const entry of readdirSync(fingerprints)) {
+			const match = /^(.+)-[0-9a-f]{16}$/.exec(entry);
+			if (match && names.has(match[1])) {
+				rmSync(join(fingerprints, entry), { recursive: true, force: true });
+			}
+		}
+	}
+}
+
+function findFingerprintDirs(dir: string, depth: number): string[] {
+	if (depth === 0 || !existsSync(dir)) return [];
+	const found: string[] = [];
+	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+		if (!entry.isDirectory()) continue;
+		const path = join(dir, entry.name);
+		if (entry.name === ".fingerprint") found.push(path);
+		else found.push(...findFingerprintDirs(path, depth - 1));
+	}
+	return found;
 }
 
 export async function rehearseCratePublish(
@@ -215,7 +250,7 @@ export async function rehearseCratePublish(
 	const version = opts.version ?? REHEARSAL_VERSION;
 	await stageCratesForPublish(repoRoot, version, { repository: opts.repository });
 	const targetDir = process.env.CARGO_TARGET_DIR ?? join(repoRoot, "target");
-	purgeCachedOverlayCrates(order, version);
+	purgeCachedOverlayCrates(order, version, targetDir);
 	const restore = includeStandaloneCrates(repoRoot);
 	try {
 		const packages = order.flatMap((name) => ["-p", name]);
