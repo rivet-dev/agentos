@@ -23944,6 +23944,131 @@ await new Promise(() => {});
             }
         }
 
+        fn vm_fetch_writes_a_request_body_larger_than_the_socket_window() {
+            assert_node_available();
+
+            let mut sidecar = create_test_sidecar();
+            let (connection_id, session_id) =
+                authenticate_and_open_session(&mut sidecar).expect("authenticate and open session");
+            let vm_id = create_vm(
+                &mut sidecar,
+                &connection_id,
+                &session_id,
+                PermissionsPolicy::allow_all(),
+            )
+            .expect("create vm");
+            let server_cwd = temp_dir("agentos-vm-host-fetch-js-large-body-cwd");
+            write_fixture(
+                &server_cwd.join("entry.mjs"),
+                r#"
+import http from "node:http";
+
+const server = http.createServer((req, res) => {
+  if (req.url === "/early") {
+    res.writeHead(413, { "content-type": "text/plain" });
+    res.end("too large");
+    return;
+  }
+  let length = 0;
+  let sum = 0;
+  req.on("data", (chunk) => {
+    length += chunk.length;
+    for (const byte of chunk) sum = (sum + byte) >>> 0;
+  });
+  req.on("end", () => {
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end(`${length}:${sum}`);
+  });
+});
+
+server.listen(3000, "127.0.0.1", () => console.log("READY"));
+await new Promise(() => {});
+"#,
+            );
+            start_fake_javascript_process(&mut sidecar, &vm_id, &server_cwd, "proc-js-server");
+            wait_for_process_stdout_contains(&mut sidecar, &vm_id, "proc-js-server", "READY");
+
+            // Eight times the 64 KiB receive window of a kernel TCP socket.
+            let body: Vec<u8> = (0..512 * 1024).map(|index| (index % 251) as u8).collect();
+            let sum = body
+                .iter()
+                .fold(0u32, |sum, byte| sum.wrapping_add(u32::from(*byte)));
+            let expected = format!("{}:{sum}", body.len());
+            let body_base64 = base64::engine::general_purpose::STANDARD.encode(&body);
+            let dispatch = |sidecar: &mut VmManager<RecordingBridge>,
+                            request_id,
+                            path: &str,
+                            operation: Option<&str>,
+                            stream_id: Option<&str>| {
+                let result = sidecar
+                    .dispatch_blocking(request(
+                        request_id,
+                        OwnershipScope::vm(&connection_id, &session_id, &vm_id),
+                        RequestPayload::VmFetch(crate::protocol::VmFetchRequest {
+                            port: 3000,
+                            method: String::from("POST"),
+                            path: String::from(path),
+                            headers_json: String::from(
+                                r#"{"content-type":"application/octet-stream"}"#,
+                            ),
+                            body: None,
+                            body_base64: stream_id.is_none().then(|| body_base64.clone()),
+                            stream_operation: operation.map(String::from),
+                            stream_id: stream_id.map(String::from),
+                            max_bytes: None,
+                        }),
+                    ))
+                    .expect("dispatch vm fetch");
+                match result.response.payload {
+                    ResponsePayload::VmFetchResult(result) => {
+                        serde_json::from_str::<Value>(&result.response_json)
+                            .expect("parse vm fetch response")
+                    }
+                    other => panic!("unexpected vm_fetch response payload: {other:?}"),
+                }
+            };
+            let decode = |value: &Value| {
+                String::from_utf8(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(value["body"].as_str().expect("response body"))
+                        .expect("decode response body"),
+                )
+                .expect("utf8 response body")
+            };
+
+            let response = dispatch(&mut sidecar, 950, "/count", None, None);
+            assert_eq!(response["status"], Value::from(200));
+            assert_eq!(decode(&response), expected);
+
+            let head = dispatch(&mut sidecar, 951, "/count", Some("start"), None);
+            assert_eq!(head["status"], Value::from(200));
+            let stream_id = head["streamId"].as_str().expect("stream id").to_owned();
+            let mut streamed = String::new();
+            for request_id in 952..972 {
+                let chunk = dispatch(
+                    &mut sidecar,
+                    request_id,
+                    "/",
+                    Some("read"),
+                    Some(&stream_id),
+                );
+                streamed.push_str(&decode(&chunk));
+                if chunk["done"] == Value::Bool(true) {
+                    break;
+                }
+            }
+            assert_eq!(streamed, expected);
+
+            // A guest that answers without reading the body still answers.
+            let early = dispatch(&mut sidecar, 980, "/early", None, None);
+            assert_eq!(early["status"], Value::from(413));
+            assert_eq!(decode(&early), "too large");
+
+            sidecar
+                .kill_process_internal(&vm_id, "proc-js-server", "SIGKILL")
+                .expect("kill javascript server process");
+        }
+
         fn vm_fetch_stream_start_pumps_deferred_target_host_calls() {
             assert_node_available();
 
@@ -28886,6 +29011,11 @@ try {
         }
 
         #[test]
+        fn aae_vm_fetch_writes_a_request_body_larger_than_the_socket_window() {
+            run_isolated_service_test("vm-fetch-kernel-tcp-large-request");
+        }
+
+        #[test]
         fn aaf_vm_fetch_kernel_tcp_decodes_chunked_response_body() {
             run_isolated_service_test("vm-fetch-kernel-tcp-chunked");
         }
@@ -29111,6 +29241,9 @@ try {
                 }
                 "vm-fetch-kernel-tcp-success" => {
                     vm_fetch_reaches_javascript_http_server_over_kernel_tcp();
+                }
+                "vm-fetch-kernel-tcp-large-request" => {
+                    vm_fetch_writes_a_request_body_larger_than_the_socket_window();
                 }
                 "vm-fetch-kernel-tcp-chunked" => {
                     vm_fetch_kernel_tcp_decodes_chunked_response_body();

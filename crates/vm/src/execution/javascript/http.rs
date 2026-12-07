@@ -632,9 +632,18 @@ struct OwnedKernelFetchSocket {
     socket_id: SocketId,
     capability: Option<agentos_driver_tokio::capability::CapabilityLease>,
     armed: bool,
+    // The serialized request and how much of it the guest socket has accepted.
+    // A request larger than the peer's receive window is written as the guest
+    // reads.
+    request: Vec<u8>,
+    request_written: usize,
 }
 
 impl OwnedKernelFetchSocket {
+    fn has_pending_request(&self) -> bool {
+        self.request_written < self.request.len()
+    }
+
     fn identity(&self) -> Option<(u64, u64)> {
         self.capability
             .as_ref()
@@ -735,17 +744,48 @@ fn open_owned_kernel_fetch_socket(
         vm,
         target_process_id,
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
-        &request_bytes,
+        request_bytes,
         enforce_stream_limit,
         false,
     )
+}
+
+/// Writes as much of `request[written..]` as the peer's receive window takes
+/// and returns the number of bytes written.
+fn write_owned_kernel_fetch_request(
+    kernel: &mut SidecarKernel,
+    kernel_pid: u32,
+    socket_id: SocketId,
+    request: &[u8],
+    written: usize,
+) -> Result<usize, VmError> {
+    let mut total = 0;
+    while written + total < request.len() {
+        let start = written + total;
+        let end = request.len().min(start + VM_FETCH_STREAM_CHUNK_MAX_BYTES);
+        match kernel.socket_write(
+            EXECUTION_DRIVER_NAME,
+            kernel_pid,
+            socket_id,
+            &request[start..end],
+        ) {
+            Ok(0) => break,
+            Ok(count) => total += count,
+            Err(error) if error.code() == "EAGAIN" => break,
+            // The guest stopped reading. Like an HTTP client, give up on the
+            // rest of the request and let the response, if any, decide.
+            Err(error) if error.code() == "EPIPE" => return Ok(request.len() - written),
+            Err(error) => return Err(kernel_error(error)),
+        }
+    }
+    Ok(total)
 }
 
 fn open_owned_kernel_http_socket(
     vm: &crate::state::VmHandle,
     target_process_id: &str,
     address: SocketAddr,
-    request_bytes: &[u8],
+    request: Vec<u8>,
     enforce_stream_limit: bool,
     vm_owned: bool,
 ) -> Result<OwnedKernelFetchSocket, VmError> {
@@ -806,26 +846,21 @@ fn open_owned_kernel_http_socket(
                     InetSocketAddress::new(address.ip().to_string(), address.port()),
                 )
                 .map_err(kernel_error)?;
-            if !request_bytes.is_empty() {
-                let written = vm.kernel
-                    .socket_write(EXECUTION_DRIVER_NAME, kernel_pid, socket_id, request_bytes)
-                    .map_err(kernel_error)?;
-                if written != request_bytes.len() {
-                    return Err(VmError::host("EAGAIN", "VM fetch request exceeded socket write capacity"));
-                }
-            }
-            Ok(())
+            write_owned_kernel_fetch_request(&mut vm.kernel, kernel_pid, socket_id, &request, 0)
         })();
-        if let Err(error) = setup {
-            let close_result =
-                close_kernel_socket_idempotent(&mut vm.kernel, kernel_pid, socket_id);
-            if let Err(close_error) = close_result {
-                eprintln!(
-                    "ERR_AGENTOS_VM_FETCH_SOCKET_CLEANUP: setup rollback failed: {close_error}"
-                );
+        let request_written = match setup {
+            Ok(written) => written,
+            Err(error) => {
+                let close_result =
+                    close_kernel_socket_idempotent(&mut vm.kernel, kernel_pid, socket_id);
+                if let Err(close_error) = close_result {
+                    eprintln!(
+                        "ERR_AGENTOS_VM_FETCH_SOCKET_CLEANUP: setup rollback failed: {close_error}"
+                    );
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
 
         let kernel_pid = if vm_owned {
             if let Err(error) = vm.kernel.socket_retain_for_vm(EXECUTION_DRIVER_NAME, kernel_pid, socket_id) {
@@ -867,6 +902,8 @@ fn open_owned_kernel_http_socket(
             socket_id,
             capability: Some(capability),
             armed: true,
+            request,
+            request_written,
         })
     })
 }
@@ -1258,7 +1295,8 @@ pub(in crate::execution) async fn dispatch_owned_kernel_http_request(
             ))
         })??;
     let operation = async {
-        let socket = open_owned_kernel_http_socket(vm, process_id, address, &[], false, false)?;
+        let socket =
+            open_owned_kernel_http_socket(vm, process_id, address, Vec::new(), false, false)?;
         let tls = if request.url.scheme() == "https" {
             let endpoint = vm.try_read("get owned HTTP TLS endpoint", |vm| {
                 let peer = vm
@@ -1350,19 +1388,33 @@ pub(in crate::execution) async fn dispatch_owned_kernel_http_request(
 }
 
 fn poll_owned_kernel_fetch_socket(
-    socket: &OwnedKernelFetchSocket,
+    socket: &mut OwnedKernelFetchSocket,
     response_buffer: &mut Vec<u8>,
     peer_closed: &mut bool,
     label: &str,
 ) -> Result<bool, VmError> {
+    let (kernel_pid, socket_id) = (socket.kernel_pid, socket.socket_id);
+    let (request, request_written) = (&socket.request, &mut socket.request_written);
     socket.vm.try_command("poll owned VM fetch socket", |vm| {
+        let sent = if *request_written < request.len() && !*peer_closed {
+            write_owned_kernel_fetch_request(
+                &mut vm.kernel,
+                kernel_pid,
+                socket_id,
+                request,
+                *request_written,
+            )?
+        } else {
+            0
+        };
+        *request_written += sent;
         let poll = vm
             .kernel
             .poll_targets(
                 EXECUTION_DRIVER_NAME,
-                socket.kernel_pid,
+                kernel_pid,
                 vec![PollTargetEntry::socket(
-                    socket.socket_id,
+                    socket_id,
                     POLLIN | POLLHUP | POLLERR,
                 )],
                 0,
@@ -1383,8 +1435,8 @@ fn poll_owned_kernel_fetch_socket(
             loop {
                 match vm.kernel.socket_read(
                     EXECUTION_DRIVER_NAME,
-                    socket.kernel_pid,
-                    socket.socket_id,
+                    kernel_pid,
+                    socket_id,
                     VM_FETCH_STREAM_CHUNK_MAX_BYTES,
                 ) {
                     Ok(Some(bytes)) if !bytes.is_empty() => {
@@ -1408,7 +1460,7 @@ fn poll_owned_kernel_fetch_socket(
         if revents.intersects(POLLHUP) {
             *peer_closed = true;
         }
-        Ok(response_buffer.len() != before || *peer_closed)
+        Ok(sent > 0 || response_buffer.len() != before || *peer_closed)
     })
 }
 
@@ -1504,7 +1556,7 @@ async fn dispatch_owned_kernel_http_fetch(
             )));
         }
         let progressed = poll_owned_kernel_fetch_socket(
-            &socket,
+            &mut socket,
             &mut response_buffer,
             &mut peer_closed,
             "vm.fetch",
@@ -1527,7 +1579,7 @@ async fn start_owned_kernel_http_fetch_stream(
     body_bytes: Option<&[u8]>,
     max_response_bytes: usize,
 ) -> Result<String, VmError> {
-    let socket = open_owned_kernel_fetch_socket(
+    let mut socket = open_owned_kernel_fetch_socket(
         vm,
         target_process_id,
         port,
@@ -1568,7 +1620,7 @@ async fn start_owned_kernel_http_fetch_stream(
             )));
         }
         let progressed = poll_owned_kernel_fetch_socket(
-            &socket,
+            &mut socket,
             &mut response_buffer,
             &mut peer_closed,
             "vm.fetchStream",
@@ -1578,6 +1630,26 @@ async fn start_owned_kernel_http_fetch_stream(
                 .await?;
         }
     };
+    // A guest that answers before it has read the whole request still gets the
+    // rest of it; the stream only reads from here on.
+    while socket.has_pending_request() && !peer_closed {
+        if Instant::now() >= deadline {
+            return Err(VmError::Execution(format!(
+                "ERR_AGENTOS_VM_FETCH_TIMEOUT: timed out writing the request body after {} ms; raise AGENTOS_HTTP_LOOPBACK_REQUEST_TIMEOUT_MS",
+                http_loopback_request_timeout().as_millis()
+            )));
+        }
+        let progressed = poll_owned_kernel_fetch_socket(
+            &mut socket,
+            &mut response_buffer,
+            &mut peer_closed,
+            "vm.fetchStream",
+        )?;
+        if !progressed {
+            wait_for_owned_fetch_progress(&socket.readiness_notify, &process_notify, deadline)
+                .await?;
+        }
+    }
 
     let mut state = socket.into_stream_state(
         target_process_id.to_owned(),
