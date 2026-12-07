@@ -4315,47 +4315,6 @@ where
                 },
             )
         }
-        NetworkOperation::Poll {
-            interests,
-            deadline_ms: _,
-        } => {
-            let mut ready = Vec::new();
-            for interest in interests.into_vec() {
-                let description_id = managed_fd_description_id(&context, interest.fd)?;
-                let readable = if interest.readable {
-                    match &managed_route(&context, description_id)? {
-                        ManagedHostNetRoute::TcpSocket(id)
-                        | ManagedHostNetRoute::UnixSocket(id) => {
-                            let response = service_managed_network_operation(
-                                managed_socket_context(&mut context),
-                                NetworkOperation::ManagedPoll {
-                                    socket_id: bounded_managed_id(id.clone())?,
-                                    wait_ms: 0,
-                                },
-                            )?;
-                            !matches!(response_value(&response), Some(Value::Null) | None)
-                        }
-                        ManagedHostNetRoute::TcpListener(_)
-                        | ManagedHostNetRoute::UnixListener(_) => false,
-                        ManagedHostNetRoute::UdpSocket(id) => context
-                            .process
-                            .udp_sockets
-                            .get(id)
-                            .and_then(|socket| socket.pending_datagram.lock().ok())
-                            .is_some_and(|pending| pending.is_some()),
-                        _ => false,
-                    }
-                } else {
-                    false
-                };
-                ready.push(json!({
-                    "fd": interest.fd,
-                    "readable": readable,
-                    "writable": interest.writable,
-                }));
-            }
-            Ok(json!({ "ready": ready }).into())
-        }
         other => Err(VmError::host(
             "EINVAL",
             format!("unsupported managed fd operation: {other:?}"),
@@ -4418,7 +4377,6 @@ fn is_managed_fd_operation(operation: &NetworkOperation) -> bool {
             | NetworkOperation::PeerAddress { .. }
             | NetworkOperation::GetOption { .. }
             | NetworkOperation::SetOption { .. }
-            | NetworkOperation::Poll { .. }
             | NetworkOperation::TlsConnect { .. }
     )
 }
@@ -5300,7 +5258,7 @@ impl SidecarHostCapability<NetworkOperation> for NetworkCapability {
 #[cfg(test)]
 mod managed_tests {
     use super::*;
-    use crate::execution::host_dispatch::inventory::WASM_RUNNER_RPC_INVENTORY;
+    use crate::execution::host_dispatch::inventory::COMPATIBILITY_RPC_INVENTORY;
     use crate::executor::backend::{DirectHostReplyTarget, HostCallIdentity};
     use agentos_vm_kernel::command_registry::CommandDriver;
     use agentos_vm_kernel::kernel::{KernelVmConfig, SpawnOptions};
@@ -5689,12 +5647,6 @@ mod managed_tests {
                 args: vec![json!(3), json!("reuse-address"), json!(true)],
                 raw_bytes_args: HashMap::new(),
             },
-            "process.hostnet_poll" => HostRpcRequest {
-                id: 1,
-                method: method.to_owned(),
-                args: vec![json!([{ "fd": 3, "readable": true }]), json!(0)],
-                raw_bytes_args: HashMap::new(),
-            },
             "process.hostnet_tls_connect" => HostRpcRequest {
                 id: 1,
                 method: method.to_owned(),
@@ -5748,7 +5700,7 @@ mod managed_tests {
 
     #[test]
     fn every_frozen_net_and_dgram_rpc_has_a_bounded_typed_route() {
-        for method in WASM_RUNNER_RPC_INVENTORY
+        for method in COMPATIBILITY_RPC_INVENTORY
             .iter()
             .copied()
             .filter(|method| method.starts_with("net.") || method.starts_with("dgram."))
@@ -5809,7 +5761,7 @@ mod managed_tests {
     #[test]
     fn every_frozen_network_family_rpc_has_a_typed_operation_route() {
         use crate::execution::host_dispatch::inventory::{capability_family, HostCapabilityFamily};
-        for method in WASM_RUNNER_RPC_INVENTORY
+        for method in COMPATIBILITY_RPC_INVENTORY
             .iter()
             .copied()
             .filter(|method| capability_family(method) == Some(HostCapabilityFamily::Network))

@@ -391,5 +391,4 @@ pub enum FilesystemOperation {
         fd: u32,
         bytes: BoundedBytes,
     },
-    Preopens,
 }

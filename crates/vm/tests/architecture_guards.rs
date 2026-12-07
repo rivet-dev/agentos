@@ -916,6 +916,66 @@ fn compatibility_wasm_filesystem_inventory_uses_only_typed_kernel_dispatch() {
     }
 }
 
+/// Native WebAssembly host imports replaced the JavaScript WASM runner, so
+/// guest JavaScript must not regain the generic `_processWasmSyncRpc` bridge or
+/// any route to the RPCs that only it could reach.
+#[test]
+fn removed_wasm_sync_rpc_bridge_has_no_global_or_production_route() {
+    const REMOVED_GLOBAL: &str = "_processWasmSyncRpc";
+    const REMOVED_RPCS: &[&str] = &[
+        "process.wasm_sync_rpc",
+        "process.exec_image_close",
+        "process.exec_image_read",
+        "process.fd_bootstrap",
+        "process.fd_chdir_path",
+        "process.fd_description_alias_count",
+        "process.fd_description_identity",
+        "process.fd_open",
+        "process.fd_path",
+        "process.fd_preopens",
+        "process.hostnet_poll",
+        "process.image",
+        "process.signal_begin",
+        "process.signal_mask",
+        "process.signal_mask_scope_begin",
+        "process.signal_mask_scope_end",
+        "process.waitpid_transition",
+    ];
+
+    let root = repo_root();
+    for path in [
+        "crates/vm-host-interface/vm-host-interface.json",
+        "packages/build-tools/bridge-src/global-exposure.ts",
+    ] {
+        let source = std::fs::read_to_string(root.join(path))
+            .unwrap_or_else(|error| panic!("read {path}: {error}"));
+        assert!(
+            !source.contains(REMOVED_GLOBAL) && !source.contains("process.wasm_sync_rpc"),
+            "{path} must not install the removed {REMOVED_GLOBAL} bridge"
+        );
+    }
+
+    let mut offenders = Vec::new();
+    for rel in production_source_files(&root) {
+        if is_excluded_file(&rel) {
+            continue;
+        }
+        let source = std::fs::read_to_string(root.join(&rel))
+            .unwrap_or_else(|error| panic!("read {rel:?}: {error}"));
+        let production = production_source_text(&source);
+        for method in REMOVED_RPCS {
+            if production.contains(&format!("\"{method}\"")) {
+                offenders.push(format!("{}: {method}", rel.display()));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "removed WASM wrapper RPCs regained a production emitter or route:\n{}",
+        offenders.join("\n")
+    );
+}
+
 #[test]
 fn typed_process_dispatch_cannot_reconstruct_javascript_launch_protocol_types() {
     let dispatcher = include_str!("../src/execution/host_dispatch/mod.rs");

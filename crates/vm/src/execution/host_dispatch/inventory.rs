@@ -1,9 +1,12 @@
-//! Reviewed compatibility-WASM RPC inventory.
+//! Reviewed compatibility RPC inventory.
 //!
-//! The architecture guard compares these exact lists with static `callSyncRpc`
-//! literals in `wasm-runner.mjs` and methods hidden behind the generic
-//! `process.wasm_sync_rpc` bootstrap. A new runner method must be assigned to
-//! one capability family or explicitly reviewed as adapter-only.
+//! Native WebAssembly host imports (`agentos-executor-wasm-host`) and the
+//! Node bridge still name some host calls with these compatibility RPC
+//! strings before the shared decoder turns them into typed host operations.
+//! Every name must be assigned to one capability family or explicitly reviewed
+//! as adapter-only. The former generic `process.wasm_sync_rpc` wrapper and the
+//! RPCs only it could reach are gone; `REMOVED_WASM_WRAPPER_RPCS` keeps those
+//! names rejected.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HostCapabilityFamily {
@@ -17,7 +20,7 @@ pub(super) enum HostCapabilityFamily {
     Entropy,
 }
 
-pub(super) const WASM_RUNNER_RPC_INVENTORY: &[&str] = &[
+pub(super) const COMPATIBILITY_RPC_INVENTORY: &[&str] = &[
     "__kernel_isatty",
     "__kernel_poll",
     "__kernel_stdin_read",
@@ -44,15 +47,19 @@ pub(super) const WASM_RUNNER_RPC_INVENTORY: &[&str] = &[
     "dns.resolveRawRr",
     "fs.accessSync",
     "fs.blockingIoTimeoutMsSync",
+    "fs.chmodForProcessSync",
+    "fs.chownSync",
     "fs.collapseRangeSync",
     "fs.fallocateSync",
     "fs.fgetxattrSync",
     "fs.fiemapAtSync",
+    "fs.fiemapSync",
     "fs.flistxattrSync",
     "fs.fremovexattrSync",
     "fs.fsetxattrSync",
     "fs.getxattrSync",
     "fs.insertRangeSync",
+    "fs.lchownSync",
     "fs.linkFdSync",
     "fs.listxattrSync",
     "fs.mknodSync",
@@ -65,6 +72,7 @@ pub(super) const WASM_RUNNER_RPC_INVENTORY: &[&str] = &[
     "fs.setxattrSync",
     "fs.statSync",
     "fs.statfsSync",
+    "fs.truncateForProcessSync",
     "fs.zeroRangeSync",
     "net.bind_connected_unix",
     "net.bind_unix",
@@ -83,25 +91,21 @@ pub(super) const WASM_RUNNER_RPC_INVENTORY: &[&str] = &[
     "process.clock_resolution",
     "process.clock_time",
     "process.exec",
-    "process.exec_image_close",
     "process.exec_image_open",
     "process.exec_image_open_fd",
-    "process.exec_image_read",
     "process.exec_fd_image_commit",
-    "process.fd_chdir_path",
     "process.fd_chmod",
     "process.fd_chown",
     "process.fd_close",
     "process.fd_closefrom",
     "process.fd_datasync",
-    "process.fd_description_identity",
     "process.fd_dup",
+    "process.fd_dup2",
     "process.fd_dup_min",
     "process.fd_filestat",
     "process.fd_flock",
     "process.fd_getfd",
     "process.fd_move",
-    "process.fd_path",
     "process.fd_pipe",
     "process.fd_pread",
     "process.fd_preopen",
@@ -115,7 +119,7 @@ pub(super) const WASM_RUNNER_RPC_INVENTORY: &[&str] = &[
     "process.fd_sendmsg_rights",
     "process.fd_set_flags",
     "process.fd_setfd",
-    "process.fd_bootstrap",
+    "process.fd_snapshot",
     "process.fd_socket_shutdown",
     "process.fd_socketpair",
     "process.fd_stat",
@@ -146,7 +150,6 @@ pub(super) const WASM_RUNNER_RPC_INVENTORY: &[&str] = &[
     "process.hostnet_listen",
     "process.hostnet_local_address",
     "process.hostnet_peer_address",
-    "process.hostnet_poll",
     "process.hostnet_recv",
     "process.hostnet_send",
     "process.hostnet_set_option",
@@ -182,47 +185,42 @@ pub(super) const WASM_RUNNER_RPC_INVENTORY: &[&str] = &[
     "process.setrlimit",
     "process.setuid",
     "process.signal_end",
-    "process.signal_mask",
     "process.signal_state",
     "process.sleep",
     "process.system_identity",
     "process.take_signal",
     "process.umask",
     "process.waitpid",
+];
+
+/// RPCs that only the removed `_processWasmSyncRpc` JavaScript global
+/// (`process.wasm_sync_rpc`) could reach. No executor or bridge global emits
+/// them, and the shared decoder must not route them.
+#[cfg(test)]
+pub(super) const REMOVED_WASM_WRAPPER_RPCS: &[&str] = &[
+    "process.wasm_sync_rpc",
+    "process.exec_image_close",
+    "process.exec_image_read",
+    "process.fd_bootstrap",
+    "process.fd_chdir_path",
+    "process.fd_description_alias_count",
+    "process.fd_description_identity",
+    "process.fd_open",
+    "process.fd_path",
+    "process.fd_preopens",
+    "process.hostnet_poll",
+    "process.image",
+    "process.signal_begin",
+    "process.signal_mask",
+    "process.signal_mask_scope_begin",
+    "process.signal_mask_scope_end",
     "process.waitpid_transition",
 ];
 
-/// Semantic RPCs emitted only through the generic `process.wasm_sync_rpc`
-/// wrapper in the V8 compatibility bootstrap. They do not appear as literal
-/// `callSyncRpc(...)` targets in `wasm-runner.mjs`, so keeping this reviewed
-/// delta frozen prevents Linux operations from silently bypassing typed host
-/// dispatch behind the wrapper.
-pub(super) const WASM_WRAPPED_ONLY_RPC_INVENTORY: &[&str] = &[
-    "fs.chmodForProcessSync",
-    "fs.chownSync",
-    "fs.fiemapSync",
-    "fs.lchownSync",
-    "fs.truncateForProcessSync",
-    "process.fd_description_alias_count",
-    "process.fd_dup2",
-    "process.fd_open",
-    "process.fd_preopens",
-    "process.fd_snapshot",
-    "process.image",
-    "process.signal_begin",
-    "process.signal_mask_scope_begin",
-    "process.signal_mask_scope_end",
-];
-
-/// These calls coordinate the current V8 compatibility adapter rather than
-/// representing a guest Linux operation. They may remain on the legacy bridge
-/// until the corresponding runner projection is deleted.
-pub(super) const WASM_ADAPTER_ONLY_RPCS: &[&str] = &[
-    "fs.blockingIoTimeoutMsSync",
-    "process.fd_description_alias_count",
-    "process.fd_description_identity",
-    "process.fd_snapshot",
-];
+/// These calls coordinate an execution adapter rather than representing a
+/// guest Linux operation, so they have no capability family.
+pub(super) const WASM_ADAPTER_ONLY_RPCS: &[&str] =
+    &["fs.blockingIoTimeoutMsSync", "process.fd_snapshot"];
 
 pub(super) fn capability_family(method: &str) -> Option<HostCapabilityFamily> {
     if WASM_ADAPTER_ONLY_RPCS.contains(&method) {
@@ -233,12 +231,9 @@ pub(super) fn capability_family(method: &str) -> Option<HostCapabilityFamily> {
             method,
             "process.exec"
                 | "process.exec_fd_image_commit"
-                | "process.exec_image_close"
                 | "process.exec_image_open"
                 | "process.exec_image_open_fd"
-                | "process.exec_image_read"
                 | "process.getpgid"
-                | "process.image"
                 | "process.getrlimit"
                 | "process.kill"
                 | "process.setpgid"
@@ -246,7 +241,6 @@ pub(super) fn capability_family(method: &str) -> Option<HostCapabilityFamily> {
                 | "process.system_identity"
                 | "process.umask"
                 | "process.waitpid"
-                | "process.waitpid_transition"
         )
     {
         return Some(HostCapabilityFamily::Process);
@@ -326,11 +320,7 @@ pub(super) fn capability_family(method: &str) -> Option<HostCapabilityFamily> {
 
 #[cfg(test)]
 pub(super) fn semantic_rpc_inventory() -> std::collections::BTreeSet<&'static str> {
-    WASM_RUNNER_RPC_INVENTORY
-        .iter()
-        .chain(WASM_WRAPPED_ONLY_RPC_INVENTORY)
-        .copied()
-        .collect()
+    COMPATIBILITY_RPC_INVENTORY.iter().copied().collect()
 }
 
 #[cfg(test)]
@@ -340,30 +330,29 @@ mod tests {
 
     #[test]
     fn every_frozen_semantic_rpc_is_typed_or_explicitly_adapter_only() {
-        let direct = WASM_RUNNER_RPC_INVENTORY
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>();
-        assert_eq!(direct.len(), WASM_RUNNER_RPC_INVENTORY.len());
-        let wrapped_only = WASM_WRAPPED_ONLY_RPC_INVENTORY
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>();
-        assert_eq!(wrapped_only.len(), WASM_WRAPPED_ONLY_RPC_INVENTORY.len());
-        assert!(direct.is_disjoint(&wrapped_only));
         let inventory = semantic_rpc_inventory();
+        assert_eq!(inventory.len(), COMPATIBILITY_RPC_INVENTORY.len());
         let adapter_only = WASM_ADAPTER_ONLY_RPCS
             .iter()
             .copied()
             .collect::<BTreeSet<_>>();
         assert_eq!(adapter_only.len(), WASM_ADAPTER_ONLY_RPCS.len());
         assert!(adapter_only.is_subset(&inventory));
-        for method in inventory {
+        for method in &inventory {
             assert_eq!(
                 capability_family(method).is_some(),
                 !adapter_only.contains(method),
                 "{method} must have exactly one reviewed route",
             );
         }
+        let removed = REMOVED_WASM_WRAPPER_RPCS
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(removed.len(), REMOVED_WASM_WRAPPER_RPCS.len());
+        assert!(
+            removed.is_disjoint(&inventory),
+            "removed WASM wrapper RPCs must not return to the live inventory"
+        );
     }
 }

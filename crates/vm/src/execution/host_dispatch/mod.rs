@@ -39,15 +39,14 @@ use super::*;
 use crate::executor::backend::{ExecutionEvent, HostCallReply, PayloadLimit};
 use crate::executor::host::{
     BoundedBytes, BoundedExecutableImageResolutionRequest, BoundedProcessLaunchRequest,
-    BoundedString, BoundedUsize, BoundedVec, ClockOperation, CommittedProcessImage,
-    DescriptorSyncKind, DescriptorWhence, DnsAddressFamily, EntropyOperation,
-    ExecutableImageResolutionRequest, ExecutableImageSource, FileRangeOperation, FileTimeUpdate,
-    FilesystemOperation, FilesystemRecordLockKind, GuestClockId, GuestOpenRights, GuestOpenSpec,
-    HostOperation, IdentityIdKind, IdentityOperation, KernelPollInterest, ManagedTcpEndpoint,
-    ManagedUdpFamily, ManagedUnixAddress, MetadataTarget, NetworkOperation, PollInterest,
-    ProcessLaunchOptions, ProcessLaunchRequest, ProcessOperation, RecordLockCommand,
-    ResourceLimitKind, ResourceLimitValue, SignalActionValue, SignalDispositionValue,
-    SignalMaskHow, SignalOperation, SignalSetValue, SocketAddress,
+    BoundedString, BoundedUsize, BoundedVec, ClockOperation, DescriptorSyncKind, DescriptorWhence,
+    DnsAddressFamily, EntropyOperation, ExecutableImageResolutionRequest, ExecutableImageSource,
+    FileRangeOperation, FileTimeUpdate, FilesystemOperation, FilesystemRecordLockKind,
+    GuestClockId, GuestOpenRights, GuestOpenSpec, HostOperation, IdentityIdKind, IdentityOperation,
+    KernelPollInterest, ManagedTcpEndpoint, ManagedUdpFamily, ManagedUnixAddress, MetadataTarget,
+    NetworkOperation, ProcessLaunchOptions, ProcessLaunchRequest, ProcessOperation,
+    RecordLockCommand, ResourceLimitKind, ResourceLimitValue, SignalActionValue,
+    SignalDispositionValue, SignalMaskHow, SignalOperation, SignalSetValue, SocketAddress,
     SocketDomain as HostSocketDomain, SocketKind, SocketOptionName, SocketOptionValue,
     SocketShutdown, SocketValidationRequirement, TerminalAttributes, TerminalOperation,
     TerminalWindowSize, WaitTarget, XattrOperation,
@@ -681,8 +680,7 @@ pub(super) fn authorize_host_operation(
         ) => Ok(()),
         HostOperation::Network(operation) => Err(tier_denied("EACCES", tier, "network", operation)),
         HostOperation::Process(
-            ProcessOperation::GetImage { .. }
-            | ProcessOperation::SystemIdentity
+            ProcessOperation::SystemIdentity
             | ProcessOperation::OpenExecutableImage { .. }
             | ProcessOperation::ReadExecutableImage { .. }
             | ProcessOperation::CloseExecutableImage { .. },
@@ -715,8 +713,6 @@ pub(super) fn authorize_host_operation(
                 set: SignalSetValue(0),
                 ..
             }
-            | SignalOperation::BeginDelivery
-            | SignalOperation::BeginDeliveryForThread { .. }
             | SignalOperation::TakePublishedDelivery
             | SignalOperation::TakePublishedDeliveryForThread { .. }
             | SignalOperation::EndDelivery { .. }
@@ -797,11 +793,7 @@ pub(super) fn decode_compatibility_host_call(
     full_filesystem: bool,
     max_reply_bytes: usize,
 ) -> Result<ActiveExecutionEvent, VmError> {
-    let remapped = remap_wasm_process_sync_rpc(&call.request)?;
-    let mut request = match remapped {
-        Some(request) => std::borrow::Cow::Owned(request),
-        None => std::borrow::Cow::Borrowed(&call.request),
-    };
+    let mut request = std::borrow::Cow::Borrowed(&call.request);
     let deferred_fs_read = matches!(request.method.as_str(), "fs.read" | "fs.readSync")
         && javascript_sync_rpc_arg_u64_optional(&request.args, 2, "filesystem read position")?
             .is_none();
@@ -858,10 +850,6 @@ fn decode_host_operation(
         | "process.ipc_poll" | "process.ipc_update" => HostOperation::Process(
             ProcessOperation::Ipc(ipc::decode(request, max_reply_bytes)?),
         ),
-        "process.fd_preopens" => HostOperation::Filesystem(FilesystemOperation::Preopens),
-        "process.fd_bootstrap" => {
-            HostOperation::Filesystem(FilesystemOperation::BootstrapDescriptors)
-        }
         "process.fd_close" => HostOperation::Filesystem(FilesystemOperation::Close {
             fd: javascript_sync_rpc_arg_u32(&request.args, 0, "fd_close fd")?,
         }),
@@ -1102,48 +1090,6 @@ fn decode_host_operation(
             )?)?,
             value: decode_hostnet_socket_option_value(request.args.get(2), "socket option value")?,
         }),
-        "process.hostnet_poll" => {
-            let raw = request
-                .args
-                .first()
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    VmError::host("EINVAL", "host-network poll interests must be an array")
-                })?;
-            let interests = raw
-                .iter()
-                .map(|value| {
-                    let entry = value.as_object().ok_or_else(|| {
-                        VmError::host("EINVAL", "poll interest must be an object")
-                    })?;
-                    Ok(PollInterest {
-                        fd: entry
-                            .get("fd")
-                            .and_then(Value::as_u64)
-                            .and_then(|fd| u32::try_from(fd).ok())
-                            .ok_or_else(|| VmError::host("EINVAL", "poll fd must be u32"))?,
-                        readable: entry
-                            .get("readable")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        writable: entry
-                            .get("writable")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                    })
-                })
-                .collect::<Result<Vec<_>, VmError>>()?;
-            let limit = PayloadLimit::new("limits.kernel.maxPollDescriptors", 1024)
-                .map_err(VmError::from)?;
-            HostOperation::Network(NetworkOperation::Poll {
-                interests: BoundedVec::try_new(interests, &limit).map_err(VmError::from)?,
-                deadline_ms: javascript_sync_rpc_arg_u64_optional(
-                    &request.args,
-                    1,
-                    "host-network poll deadline",
-                )?,
-            })
-        }
         "process.hostnet_tls_connect" => {
             let name_limit =
                 PayloadLimit::new("runtime.network.maxHostBytes", 253).map_err(VmError::from)?;
@@ -1483,48 +1429,6 @@ fn decode_host_operation(
                 resolution: decode_executable_image_resolution(&request.args, 1, max_reply_bytes)?,
             })
         }
-        "process.exec_image_read" => {
-            let handle =
-                javascript_sync_rpc_arg_str(&request.args, 0, "process.exec_image_read handle")?
-                    .parse::<u64>()
-                    .map_err(|_| VmError::host("EINVAL", "exec image handle must be u64"))?;
-            let offset =
-                javascript_sync_rpc_arg_str(&request.args, 1, "process.exec_image_read offset")?
-                    .parse::<u64>()
-                    .map_err(|_| VmError::host("EINVAL", "exec image offset must be u64"))?;
-            let requested = usize::try_from(javascript_sync_rpc_arg_u64(
-                &request.args,
-                2,
-                "process.exec_image_read byte length",
-            )?)
-            .map_err(|_| VmError::host("E2BIG", "exec image read length exceeds usize"))?;
-            let encoded_reply = requested
-                .checked_add(2)
-                .and_then(|value| value.checked_div(3))
-                .and_then(|value| value.checked_mul(4))
-                .and_then(|value| value.checked_add(37))
-                .ok_or_else(|| {
-                    VmError::host("E2BIG", "exec image encoded reply size overflows usize")
-                })?;
-            PayloadLimit::new("limits.reactor.maxBridgeResponseBytes", max_reply_bytes)
-                .map_err(VmError::from)?
-                .admit(encoded_reply)
-                .map_err(VmError::from)?;
-            let raw_limit = PayloadLimit::new("maxExecImageReadBytes", max_reply_bytes)
-                .map_err(VmError::from)?;
-            HostOperation::Process(ProcessOperation::ReadExecutableImage {
-                handle,
-                offset,
-                max_bytes: BoundedUsize::try_new(requested, &raw_limit).map_err(VmError::from)?,
-            })
-        }
-        "process.exec_image_close" => {
-            let handle =
-                javascript_sync_rpc_arg_str(&request.args, 0, "process.exec_image_close handle")?
-                    .parse::<u64>()
-                    .map_err(|_| VmError::host("EINVAL", "exec image handle must be u64"))?;
-            HostOperation::Process(ProcessOperation::CloseExecutableImage { handle })
-        }
         "process.umask" => HostOperation::Process(ProcessOperation::Umask {
             new_mask: javascript_sync_rpc_arg_u32_optional(&request.args, 0, "process umask")?,
         }),
@@ -1585,31 +1489,7 @@ fn decode_host_operation(
             )?,
             temporary_mask: None,
         }),
-        "process.waitpid_transition" => HostOperation::Process(ProcessOperation::WaitTransition {
-            target: decode_wait_target(javascript_sync_rpc_arg_i32(
-                &request.args,
-                0,
-                "waitpid selector",
-            )?)?,
-            options: decode_wait_options(javascript_sync_rpc_arg_u32(
-                &request.args,
-                1,
-                "waitpid options",
-            )?)?,
-        }),
         "process.system_identity" => HostOperation::Process(ProcessOperation::SystemIdentity),
-        "process.image" => HostOperation::Process(ProcessOperation::GetImage {
-            max_reply_bytes: BoundedUsize::try_new(
-                max_reply_bytes,
-                &PayloadLimit::with_warning_hook(
-                    "limits.reactor.maxBridgeResponseBytes",
-                    max_reply_bytes,
-                    None,
-                )
-                .map_err(VmError::from)?,
-            )
-            .map_err(VmError::from)?,
-        }),
         "process.getuid" => identity_id(IdentityIdKind::RealUser),
         "process.geteuid" => identity_id(IdentityIdKind::EffectiveUser),
         "process.getgid" => identity_id(IdentityIdKind::RealGroup),
@@ -1787,7 +1667,6 @@ fn decode_host_operation(
             }
         }
         "process.take_signal" => HostOperation::Signal(SignalOperation::TakePublishedDelivery),
-        "process.signal_begin" => HostOperation::Signal(SignalOperation::BeginDelivery),
         "process.signal_end" => HostOperation::Signal(SignalOperation::EndDelivery {
             token: javascript_sync_rpc_arg_u64(&request.args, 0, "signal token")?,
         }),
@@ -1823,38 +1702,6 @@ fn decode_host_operation(
                     flags: registration.flags,
                     mask: signal_set_from_u32(registration.mask)?,
                 },
-            })
-        }
-        "process.signal_mask" => {
-            let raw_how = javascript_sync_rpc_arg_u32(&request.args, 0, "signal-mask operation")?;
-            let set = decode_signal_set(request.args.get(1))?;
-            let how = match raw_how {
-                0 => SignalMaskHow::Block,
-                1 => SignalMaskHow::Unblock,
-                2 => SignalMaskHow::Set,
-                // The compatibility query convention is a no-op block.
-                3 if set.0 == 0 => SignalMaskHow::Block,
-                _ => {
-                    return Err(VmError::host(
-                        "EINVAL",
-                        format!("invalid signal-mask operation {raw_how}"),
-                    ));
-                }
-            };
-            HostOperation::Signal(SignalOperation::UpdateMask { how, set })
-        }
-        "process.signal_mask_scope_begin" => {
-            HostOperation::Signal(SignalOperation::BeginTemporaryMask {
-                mask: decode_signal_set(request.args.first())?,
-            })
-        }
-        "process.signal_mask_scope_end" => {
-            HostOperation::Signal(SignalOperation::EndTemporaryMask {
-                token: javascript_sync_rpc_arg_u64(
-                    &request.args,
-                    0,
-                    "temporary signal-mask token",
-                )?,
             })
         }
         "process.random_get" => {
@@ -2527,7 +2374,6 @@ pub(super) fn requires_context_host_dispatch(operation: &HostOperation) -> bool 
                 | NetworkOperation::PeerAddress { .. }
                 | NetworkOperation::GetOption { .. }
                 | NetworkOperation::SetOption { .. }
-                | NetworkOperation::Poll { .. }
                 | NetworkOperation::TlsConnect { .. }
                 | NetworkOperation::KernelPoll { .. }
                 | NetworkOperation::PosixPoll { .. }
@@ -2754,7 +2600,6 @@ where
             | NetworkOperation::PeerAddress { .. }
             | NetworkOperation::GetOption { .. }
             | NetworkOperation::SetOption { .. }
-            | NetworkOperation::Poll { .. }
             | NetworkOperation::TlsConnect { .. }
             | NetworkOperation::ManagedBindUnix { .. }
             | NetworkOperation::ManagedBindConnectedUnix { .. }
@@ -3812,15 +3657,7 @@ mod tests {
             ("__kernel_tcgetsid", vec![json!(0)], Terminal),
             ("__pty_set_raw_mode", vec![json!(true)], Terminal),
             ("process.pty_open", vec![], Terminal),
-            ("process.signal_begin", vec![], Signal),
             ("process.signal_end", vec![json!(7)], Signal),
-            ("process.signal_mask", vec![json!(3), json!([])], Signal),
-            (
-                "process.signal_mask_scope_begin",
-                vec![json!([2, 15])],
-                Signal,
-            ),
-            ("process.signal_mask_scope_end", vec![json!(7)], Signal),
             (
                 "process.signal_state",
                 vec![json!(15), json!("user"), json!("[2]"), json!(0)],
@@ -3885,7 +3722,7 @@ mod tests {
     #[test]
     fn compatibility_decoder_emits_each_shared_capability_family_it_supports() {
         let cases = [
-            request("process.fd_preopens", vec![]),
+            request("process.fd_preopen", vec![json!(3)]),
             request(
                 "process.fd_socketpair",
                 vec![json!(1), json!(false), json!(true)],
@@ -4016,12 +3853,6 @@ mod tests {
             ),
             ("process.exec_image_open", vec![json!("/bin/sh")]),
             ("process.exec_image_open_fd", vec![json!(3)]),
-            (
-                "process.exec_image_read",
-                vec![json!("1"), json!("0"), json!(1024)],
-            ),
-            ("process.exec_image_close", vec![json!("1")]),
-            ("process.image", vec![]),
             ("process.getpgid", vec![json!(0)]),
             ("process.getrlimit", vec![json!(7)]),
             ("process.kill", vec![json!(42), json!("SIGTERM")]),
@@ -4033,7 +3864,6 @@ mod tests {
             ("process.system_identity", vec![]),
             ("process.umask", vec![Value::Null]),
             ("process.waitpid", vec![json!(-1), json!(1), json!(10_000)]),
-            ("process.waitpid_transition", vec![json!(-1), json!(1)]),
         ];
         let mut covered = BTreeSet::new();
         for (method, args) in cases {
@@ -4135,17 +3965,6 @@ mod tests {
             &request(
                 "process.getpwnam",
                 vec![json!("x".repeat(MAX_ACCOUNT_NAME_BYTES + 1))],
-            ),
-            true,
-            1024 * 1024,
-        )
-        .is_err());
-
-        let too_many_signals = vec![json!(2); MAX_SIGNAL_SET_ENTRIES + 1];
-        assert!(decode_host_operation(
-            &request(
-                "process.signal_mask_scope_begin",
-                vec![Value::Array(too_many_signals)],
             ),
             true,
             1024 * 1024,
@@ -4304,11 +4123,6 @@ mod tests {
                 },
             }
         ));
-        assert!(signal::SignalCapability::requires_claim(
-            &SignalOperation::BeginTemporaryMask {
-                mask: SignalSetValue::default(),
-            }
-        ));
         assert!(entropy::EntropyCapability::requires_claim(
             &EntropyOperation {
                 length: BoundedUsize::try_new(
@@ -4360,9 +4174,20 @@ mod tests {
     }
 
     #[test]
+    fn removed_wasm_wrapper_rpcs_have_no_typed_route() {
+        for method in inventory::REMOVED_WASM_WRAPPER_RPCS {
+            let decoded = decode_host_operation(&request(method, vec![]), true, 1024 * 1024)
+                .unwrap_or_else(|error| panic!("{method} still has a decoder: {error}"));
+            assert!(
+                decoded.is_none(),
+                "{method} must not decode to a typed host operation"
+            );
+        }
+    }
+
+    #[test]
     fn every_vm_scoped_host_family_is_classified_before_kernel_only_dispatch() {
         let cases = [
-            request("process.fd_bootstrap", Vec::new()),
             request("__kernel_stdin_read", vec![json!(4096), json!(0)]),
             request("process.fd_read", vec![json!(3), json!(4096), Value::Null]),
             request(
@@ -4393,6 +4218,9 @@ mod tests {
             );
         }
 
+        assert!(requires_context_host_dispatch(&HostOperation::Filesystem(
+            FilesystemOperation::BootstrapDescriptors,
+        )));
         assert!(!requires_context_host_dispatch(&HostOperation::Process(
             ProcessOperation::GetPid,
         )));

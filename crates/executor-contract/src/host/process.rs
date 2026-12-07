@@ -61,16 +61,6 @@ pub struct ProcessImage {
     pub session_leader: bool,
 }
 
-/// Bounded view of the userspace image currently committed in the kernel.
-/// Environment entries remain ordered key/value pairs so executor adapters
-/// can encode the exact `key=value\0` Preview1 byte sequence without reading
-/// or reconstructing process-local environment state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommittedProcessImage {
-    pub argv: BoundedVec<BoundedString>,
-    pub env: BoundedVec<(BoundedString, BoundedString)>,
-}
-
 /// One POSIX spawn file action decoded at an executor boundary.
 ///
 /// The numeric command is retained because the AgentOS libc extension is the
@@ -369,19 +359,9 @@ pub enum ProcessOperation {
         deadline_ms: Option<u64>,
         temporary_mask: Option<SignalSetValue>,
     },
-    /// Consume only a stopped/continued child transition. This is separate
-    /// from `Wait` so an adapter cannot accidentally consume terminal status
-    /// while it is coordinating the child's final output event.
-    WaitTransition {
-        target: WaitTarget,
-        options: u32,
-    },
     Kill {
         target: i32,
         signal: i32,
-    },
-    GetImage {
-        max_reply_bytes: BoundedUsize,
     },
     GetPid,
     GetParentPid,

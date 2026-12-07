@@ -249,12 +249,13 @@ fn append_process_output(buffer: &mut String, chunk: &[u8], process_id: &str, ch
     buffer.push_str(&text);
 }
 
-/// Sync RPC deferral pre-checks (`fs.writeSync` pipe detection and descendant
-/// `process.fd_read` parking) stat guest-supplied fds against the kernel fd
+/// Sync RPC deferral pre-checks (`fs.writeSync` pipe detection and the
+/// `fs.readSync` -> `process.fd_read` parking) stat guest-supplied fds against the kernel fd
 /// table. An fd the kernel does not know must still produce a prompt `EBADF`
 /// for the guest, in a top-level process and in a descendant, instead of a
 /// sidecar error that leaves the sync RPC unanswered and fails the process
 /// event pump. A peer VM on the same sidecar must keep executing afterwards.
+/// Guest JavaScript must also not see the removed `_processWasmSyncRpc` bridge.
 #[test]
 fn unknown_fd_sync_rpcs_return_ebadf_promptly_in_root_and_child() {
     assert_node_available();
@@ -284,12 +285,11 @@ const expectPromptEbadf = (label, fn) => {
     throw new Error(label + " returned " + code + " after " + elapsedMs + "ms");
   }
 };
-if (typeof _processWasmSyncRpc === "undefined") {
-  throw new Error("process sync RPC bridge is unavailable");
+if (typeof _processWasmSyncRpc !== "undefined" || "_processWasmSyncRpc" in globalThis) {
+  throw new Error("the removed WASM sync RPC bridge is visible to guest JavaScript");
 }
 expectPromptEbadf("fs.writeSync", () => fs.writeSync(987654, "x"));
-expectPromptEbadf("process.fd_read", () =>
-  _processWasmSyncRpc.applySync(void 0, ["process.fd_read", 987654, 16, 0]));
+expectPromptEbadf("fs.readSync", () => fs.readSync(987654, Buffer.alloc(16)));
 `;
 
 eval(PROBE);

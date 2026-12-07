@@ -438,11 +438,6 @@ var NODE_CUSTOM_GLOBAL_INVENTORY = [
 		rationale: "Host process pending-signal drain bridge reference.",
 	},
 	{
-		name: "_processWasmSyncRpc",
-		classification: "hardened",
-		rationale: "Allowlisted WASM process syscall bridge reference.",
-	},
-	{
 		name: "_osConfig",
 		classification: "hardened",
 		rationale:
