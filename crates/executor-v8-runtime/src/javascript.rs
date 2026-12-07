@@ -2188,12 +2188,17 @@ pub enum JavascriptExecutionError {
     OutputBufferExceeded { stream: &'static str, limit: usize },
     EventChannelClosed,
     ContextInvalidated,
+    // The execution already transferred its V8 session to teardown, which
+    // happens before its `Exited` event reaches the VM. Nothing remains to
+    // receive host events for this image.
+    SessionRetired,
 }
 
 impl fmt::Display for JavascriptExecutionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ContextInvalidated => f.write_str("ERR_AGENTOS_CONTEXT_INVALIDATED: context cleanup was interrupted; close and recreate the context"),
+            Self::SessionRetired => f.write_str("guest JavaScript execution has exited and its V8 session was torn down; it no longer accepts host events"),
             Self::EmptyArgv => f.write_str("guest JavaScript execution requires argv[0]"),
             Self::InvalidLimit(message) => write!(f, "invalid JavaScript limit: {message}"),
             Self::MissingContext(context_id) => {
@@ -2520,7 +2525,8 @@ impl JavascriptExecutionLifecycle {
                 "ERR_AGENTOS_CONTEXT_INVALIDATED: teardown ownership lock poisoned",
             )
         })?;
-        // Serialize endpoint creation with successful ownership transfer.
+        // Serialize session use (wake endpoints, stream events) with successful
+        // teardown transfer, so a caller sees either a live session or `None`.
         Ok(if *confirmed { None } else { Some(create()) })
     }
 
@@ -2803,8 +2809,15 @@ impl JavascriptExecution {
     ) -> Result<(), JavascriptExecutionError> {
         let payload = v8_runtime::json_to_cbor_payload(&payload)
             .map_err(|error| JavascriptExecutionError::RpcResponse(error.to_string()))?;
-        self.v8_session
-            .send_stream_event(event_type, payload)
+        // An exit that interrupts context cleanup (for example `process.exit()`
+        // inside a callback) tears the session down before the VM observes
+        // `Exited`. Report that as a typed retirement instead of the session
+        // manager's missing-session error so routers can drop events for a
+        // parent that no longer exists.
+        self.lifecycle
+            .with_live_readiness(|| self.v8_session.send_stream_event(event_type, payload))
+            .map_err(JavascriptExecutionError::Control)?
+            .ok_or(JavascriptExecutionError::SessionRetired)?
             .map_err(|error| JavascriptExecutionError::RpcResponse(error.to_string()))
     }
 
@@ -10380,6 +10393,53 @@ mod tests {
             .expect("execution drop should still destroy and deregister the session");
         drop(receiver);
         host.unregister_session(&session_id);
+    }
+
+    #[test]
+    fn stream_event_after_session_teardown_reports_typed_retirement() {
+        let temp = tempdir().expect("create temp dir");
+        let mut engine = JavascriptExecutionEngine::default();
+        let context = engine.create_context(CreateJavascriptContextRequest {
+            vm_id: String::from("vm-retired-stream-event"),
+            bootstrap_module: None,
+            compile_cache_root: None,
+        });
+        let execution = engine
+            .start_execution(StartJavascriptExecutionRequest {
+                limits: Default::default(),
+                argv0: None,
+                guest_runtime: Default::default(),
+                vm_id: String::from("vm-retired-stream-event"),
+                context_id: context.context_id,
+                argv: vec![String::from("./entry.mjs")],
+                env: BTreeMap::new(),
+                cwd: temp.path().to_path_buf(),
+                wasm_module_bytes: None,
+                inline_code: Some(String::from("setInterval(() => {}, 1000);")),
+            })
+            .expect("start JavaScript execution");
+        let child_exit = || json!({ "sessionId": "child-1", "code": 0, "signal": null });
+        execution
+            .send_stream_event("child_exit", child_exit())
+            .expect("a live session accepts stream events");
+
+        // Exit that interrupts context cleanup transfers teardown before the
+        // VM consumes `Exited`; the raw session is gone at that point.
+        execution
+            .lifecycle
+            .transfer_teardown(|| execution.v8_session.destroy())
+            .expect("transfer session teardown");
+        assert!(
+            execution
+                .v8_session
+                .send_stream_event("child_exit", Vec::new())
+                .is_err(),
+            "the torn-down session must no longer exist"
+        );
+        assert!(matches!(
+            execution.send_stream_event("child_exit", child_exit()),
+            Err(JavascriptExecutionError::SessionRetired)
+        ));
     }
 
     // --- Timer cancellation / cap regression tests (U4: H2 bridge timers, M3

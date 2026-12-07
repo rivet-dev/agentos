@@ -2723,7 +2723,8 @@ fn python_vfs_rpc_admission_error(error: PythonExecutionError) -> HostServiceErr
 
 fn map_javascript_error(error: JavascriptExecutionError) -> PythonExecutionError {
     match error {
-        JavascriptExecutionError::ContextInvalidated => {
+        JavascriptExecutionError::ContextInvalidated
+        | JavascriptExecutionError::SessionRetired => {
             PythonExecutionError::Control(std::io::Error::other(error))
         }
         JavascriptExecutionError::EmptyArgv => PythonExecutionError::Spawn(std::io::Error::new(
