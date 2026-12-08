@@ -4229,6 +4229,11 @@ fn run_event_loop_with_readiness(
     let mut platform_pump_wait = PLATFORM_PUMP_MIN_WAIT;
     let mut idle_heap = IdleHeapReduction::new();
     loop {
+        // Each pass owns its handles. The session's outer scope lives as long as
+        // the process, so a handle made there by a dispatch or a timer, stream,
+        // or immediate check stays alive for good, and every scavenge walks all
+        // of them.
+        v8::scope!(let scope, &mut *scope);
         // An out-of-band isolate termination may arrive between event-loop
         // passes. Check the durable abort lane before any V8 API call; querying
         // promises or timers on an already-terminated isolate can otherwise
@@ -4343,6 +4348,8 @@ fn run_event_loop_with_readiness(
         // Instead of blocking indefinitely, use a short timeout so we can
         // periodically flush microtasks (like Node.js's libuv + DrainTasks pattern).
         let cmd = loop {
+            // An idle wake must not grow the pass's scope either.
+            v8::scope!(let scope, &mut *scope);
             // An idle microtask or platform turn can hit the heap limit too.
             if crate::isolate::heap_limit_exceeded(scope) {
                 return EventLoopStatus::Terminated;
