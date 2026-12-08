@@ -11,9 +11,10 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { resolve, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
-import { spawn, spawnSync, execSync } from 'node:child_process';
+import { execSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createWasmVmRuntime } from '@rivet-dev/agentos-test-harness';
+import { hostUser, startIdleDockerFixture, type DockerFixture } from '@rivet-dev/agentos-test-harness/docker';
 import {
   allowAll,
   COMMANDS_DIR,
@@ -33,7 +34,10 @@ vi.setConfig({ testTimeout: integrationTestTimeoutMs });
 
 /** Check git binary exists in addition to base WASM binaries */
 const hasGit = hasWasmBinaries && existsSync(resolve(COMMANDS_DIR, 'git'));
-const hasHostGit = spawnSync('git', ['--version'], { stdio: 'ignore' }).status === 0;
+// Native Git (repository setup, the smart-HTTP CGI backend and the native
+// comparison run) executes in this pinned image, never raw on the host.
+const GIT_FIXTURE = resolve(import.meta.dirname, 'fixtures/docker/git');
+let gitFixture: DockerFixture | undefined;
 // Smart HTTP needs Git's libcurl-backed remote helper. It is now a real second
 // WASM binary (git-remote-http links the overlaid mbedTLS libcurl in-process);
 // git-remote-https aliases to it.
@@ -120,34 +124,23 @@ function makeCaSignedCert(caCommonName: string): {
   }
 }
 
-function runHostGit(args: string[], cwd?: string) {
-  const result = spawnSync('git', args, {
-    cwd,
-    encoding: 'utf8',
-  });
-  if (result.status !== 0) {
-    throw new Error(
-      `host git failed: git ${args.join(' ')}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
-    );
-  }
+async function nativeGitResult(args: string[]) {
+  if (!gitFixture) throw new Error('the native Git fixture is not running');
+  const result = await gitFixture.run(['git', ...args], { timeoutMs: 120_000 });
+  return {
+    status: result.status,
+    stdout: result.stdout.toString('utf8'),
+    stderr: result.stderr.toString('utf8'),
+  };
 }
 
-async function runHostGitResult(args: string[], cwd?: string) {
-  return await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolveResult, reject) => {
-    const child = spawn('git', args, { cwd });
-    const stdout: Buffer[] = [];
-    const stderr: Buffer[] = [];
-    child.stdout.on('data', (chunk) => stdout.push(Buffer.from(chunk)));
-    child.stderr.on('data', (chunk) => stderr.push(Buffer.from(chunk)));
-    child.on('error', reject);
-    child.on('close', (status) => {
-      resolveResult({
-        status,
-        stdout: Buffer.concat(stdout).toString('utf8'),
-        stderr: Buffer.concat(stderr).toString('utf8'),
-      });
-    });
-  });
+async function nativeGit(args: string[]) {
+  const result = await nativeGitResult(args);
+  if (result.status !== 0) {
+    throw new Error(
+      `native git failed: git ${args.join(' ')}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
+    );
+  }
 }
 
 /** Helper: run command and assert success */
@@ -587,7 +580,7 @@ describeIf(hasGit, 'git command', () => {
   // /etc/ssl/certs bundle (the "trusted" server) — exactly the Debian trust
   // path — while a second server signed by a CA absent from the bundle exercises
   // verify-fail, http.sslVerify=false, GIT_SSL_NO_VERIFY, and http.sslCAInfo.
-  describeIf(hasHostGit && hasGitHttpHelper, 'smart-HTTP clone/fetch/push over TLS', () => {
+  describeIf(hasGitHttpHelper, 'smart-HTTP clone/fetch/push over TLS', () => {
     let repoRoot: string;
     let trustedServer: HttpsServer;
     let untrustedServer: HttpsServer;
@@ -636,7 +629,7 @@ describeIf(hasGit, 'git command', () => {
           }
           const gitProtocol = req.headers['git-protocol'];
           const env = {
-            ...process.env,
+            HOME: '/tmp',
             GIT_HTTP_EXPORT_ALL: '1',
             GIT_PROJECT_ROOT: repoRoot,
             PATH_INFO: url.pathname,
@@ -649,7 +642,7 @@ describeIf(hasGit, 'git command', () => {
             HTTP_GIT_PROTOCOL: typeof gitProtocol === 'string' ? gitProtocol : '',
           };
 
-          const child = spawn('git', ['http-backend'], { env });
+          const child = gitFixture!.spawn(['git', 'http-backend'], { env });
           const stdout: Buffer[] = [];
           const stderr: Buffer[] = [];
           child.stdout.on('data', (chunk) => {
@@ -709,30 +702,42 @@ describeIf(hasGit, 'git command', () => {
 
     beforeAll(async () => {
       repoRoot = mkdtempSync(join(tmpdir(), 'agentos-git-https-'));
+      // repoRoot is mounted at its host path, and Git runs as this process's
+      // uid/gid. The container shares the host network so the native push
+      // comparison can reach the HTTPS servers this test runs on loopback.
+      gitFixture = await startIdleDockerFixture({
+        context: GIT_FIXTURE,
+        label: 'git',
+        user: hostUser(),
+        env: { HOME: '/tmp' },
+        hostNetwork: true,
+        mounts: [{ source: repoRoot, target: repoRoot }],
+        lifetimeSeconds: 3600,
+      });
       const worktree = join(repoRoot, 'worktree');
       const origin = join(repoRoot, 'origin.git');
 
-      runHostGit(['-c', 'init.defaultBranch=main', 'init', worktree]);
+      await nativeGit(['-c', 'init.defaultBranch=main', 'init', worktree]);
       writeFileSync(join(worktree, 'README.md'), 'remote smart clone\n');
-      runHostGit(['-C', worktree, 'add', 'README.md']);
-      runHostGit([
+      await nativeGit(['-C', worktree, 'add', 'README.md']);
+      await nativeGit([
         '-C', worktree,
         '-c', 'user.name=agentos', '-c', 'user.email=agent@example.com',
         'commit', '-m', 'seed',
       ]);
-      runHostGit(['-C', worktree, 'checkout', '-b', 'feature/deep']);
+      await nativeGit(['-C', worktree, 'checkout', '-b', 'feature/deep']);
       writeFileSync(join(worktree, 'feature.txt'), 'remote branch payload\n');
-      runHostGit(['-C', worktree, 'add', 'feature.txt']);
-      runHostGit([
+      await nativeGit(['-C', worktree, 'add', 'feature.txt']);
+      await nativeGit([
         '-C', worktree,
         '-c', 'user.name=agentos', '-c', 'user.email=agent@example.com',
         'commit', '-m', 'feature branch',
       ]);
-      runHostGit(['-C', worktree, 'checkout', 'main']);
-      runHostGit(['clone', '--bare', worktree, origin]);
-      runHostGit(['-C', origin, 'repack', '-a', '-d', '-f', '--depth=50', '--window=50']);
+      await nativeGit(['-C', worktree, 'checkout', 'main']);
+      await nativeGit(['clone', '--bare', worktree, origin]);
+      await nativeGit(['-C', origin, 'repack', '-a', '-d', '-f', '--depth=50', '--window=50']);
       // Accept anonymous pushes over smart HTTP.
-      runHostGit(['-C', origin, 'config', 'http.receivepack', 'true']);
+      await nativeGit(['-C', origin, 'config', 'http.receivepack', 'true']);
 
       const trusted = makeCaSignedCert('AgentOS Git Test Root CA');
       trustedCaPem = trusted.caPem;
@@ -749,12 +754,16 @@ describeIf(hasGit, 'git command', () => {
         makeBackendHandler(),
       );
       untrustedPort = await listen(untrustedServer);
-    });
+      // Covers a cold build of the native Git image when CI did not prebuild it.
+    }, 10 * 60_000);
 
     afterAll(async () => {
       if (trustedServer) await new Promise<void>((r) => trustedServer.close(() => r()));
       if (untrustedServer) await new Promise<void>((r) => untrustedServer.close(() => r()));
-      rmSync(repoRoot, { recursive: true, force: true });
+      try { await gitFixture?.stop(); } finally {
+        gitFixture = undefined;
+        rmSync(repoRoot, { recursive: true, force: true });
+      }
     });
 
     const trustedUrl = () => `https://127.0.0.1:${trustedPort}/origin.git`;
@@ -787,7 +796,7 @@ describeIf(hasGit, 'git command', () => {
 
       // Add a new branch on the origin (host side), then fetch it in-guest.
       const bareBranch = 'fetched-branch';
-      runHostGit(['-C', join(repoRoot, 'origin.git'), 'branch', bareBranch, 'main']);
+      await nativeGit(['-C', join(repoRoot, 'origin.git'), 'branch', bareBranch, 'main']);
 
       await run(kernel, git('-C /tmp/clone fetch origin'));
       await expectGitRef(kernel, '/tmp/clone', `refs/remotes/origin/${bareBranch}`);
@@ -799,7 +808,7 @@ describeIf(hasGit, 'git command', () => {
 
       for (let index = 0; index < 3; index++) {
         const branch = `stream-round-${index}`;
-        runHostGit(['-C', join(repoRoot, 'origin.git'), 'branch', branch, 'main']);
+        await nativeGit(['-C', join(repoRoot, 'origin.git'), 'branch', branch, 'main']);
         await run(kernel, git('-C /tmp/clone fetch origin'));
         await expectGitRef(kernel, '/tmp/clone', `refs/remotes/origin/${branch}`);
       }
@@ -821,10 +830,8 @@ describeIf(hasGit, 'git command', () => {
       expect(pushed.exitCode, pushed.stderr).toBe(0);
 
       // Verify the ref really landed in the origin bare repo (host side).
-      const originRef = spawnSync(
-        'git',
+      const originRef = await nativeGitResult(
         ['-C', join(repoRoot, 'origin.git'), 'rev-parse', '--verify', 'refs/heads/small-push'],
-        { encoding: 'utf8' },
       );
       expect(originRef.status).toBe(0);
       expect(originRef.stdout.trim()).toMatch(/^[0-9a-f]{40,64}$/);
@@ -870,17 +877,13 @@ describeIf(hasGit, 'git command', () => {
       expect(demuxStart, pushed.stderr).toBeGreaterThanOrEqual(0);
       expect(packStart, pushed.stderr).toBeGreaterThan(demuxStart);
 
-      const originRef = spawnSync(
-        'git',
+      const originRef = await nativeGitResult(
         ['-C', join(repoRoot, 'origin.git'), 'rev-parse', '--verify', 'refs/heads/large-push'],
-        { encoding: 'utf8' },
       );
       expect(originRef.status).toBe(0);
       // Confirm the large object is actually present in the origin object store.
-      const cat = spawnSync(
-        'git',
+      const cat = await nativeGitResult(
         ['-C', join(repoRoot, 'origin.git'), 'cat-file', '-s', `${originRef.stdout.trim()}:big.bin`],
-        { encoding: 'utf8' },
       );
       expect(cat.status).toBe(0);
       expect(Number(cat.stdout.trim())).toBe(big.length);
@@ -898,7 +901,7 @@ describeIf(hasGit, 'git command', () => {
     it('pack-objects failure reports the same smart-HTTP transport failure as native Git', async () => {
       const trustedCaPath = join(repoRoot, 'trusted-ca.pem');
       writeFileSync(trustedCaPath, trustedCaPem);
-      const nativeFailure = await runHostGitResult([
+      const nativeFailure = await nativeGitResult([
         '-C', join(repoRoot, 'worktree'),
         '-c', `http.sslCAInfo=${trustedCaPath}`,
         '-c', 'pack.windowMemory=bogus',
@@ -926,10 +929,8 @@ describeIf(hasGit, 'git command', () => {
         nativeFailure.stderr.match(transportFailure)?.[0].toLowerCase(),
       );
 
-      const absent = spawnSync(
-        'git',
+      const absent = await nativeGitResult(
         ['-C', join(repoRoot, 'origin.git'), 'rev-parse', '--verify', 'refs/heads/wasm-pack-failure'],
-        { encoding: 'utf8' },
       );
       expect(absent.status).not.toBe(0);
     });

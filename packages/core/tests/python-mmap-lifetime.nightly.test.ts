@@ -1,10 +1,10 @@
 // Nightly: mappings retain their opened file even when descriptor numbers are reused.
-import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import { AgentOs } from "../src/index.js";
+import { runNativePython } from "./helpers/native-python.js";
 
 const lifetime = `import os,mmap,json,sys
 base=sys.argv[1]
@@ -71,9 +71,9 @@ for (const mode of ["closed", "reused", "close-range"]) {
 		const root = mkdtempSync(join(tmpdir(), "agentos-python-map-"));
 		let vm: AgentOs | undefined;
 		try {
-			const native = spawnSync("python3", ["-c", code, root], {
-				encoding: "utf8",
-				timeout: 10_000,
+			const native = await runNativePython(code, [root], {
+				directories: [root],
+				timeoutMs: 30_000,
 			});
 			expect(native.status, native.stderr).toBe(0);
 			vm = await AgentOs.create({

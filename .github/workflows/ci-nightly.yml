@@ -164,6 +164,7 @@ jobs:
       # Do not let TypeScript dependency builds compile a second Rust copy.
       AGENTOS_SKIP_NATIVE_META_BUILD: '1'
       AGENTOS_REQUIRE_UDP_ANCILLARY: '1'
+      AGENT_OS_CLIENT_ALLOW_E2E_SKIPS: '0'
       XFSTESTS_ROOT: ${{ github.workspace }}/tests/xfstests/.work/xfstests
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -228,6 +229,14 @@ jobs:
         env:
           AGENTOS_E2E_NETWORK: '1'
           AGENTOS_SIDECAR_BIN: ${{ github.workspace }}/target/debug/agentos-sidecar
+      - name: Build Docker host fixtures for parity suites
+        timeout-minutes: 30
+        # Host programs that tests compare against (sshd, nghttpx, native curl,
+        # Git, CPython, Vim) run only in pinned Docker images, never raw on the runner.
+        run: |
+          docker version --format 'Docker {{.Server.Version}}'
+          node packages/test-harness/src/docker-fixture.ts build \
+            software/*/test/fixtures/docker/*/ packages/core/tests/fixtures/docker/*/
       - run: pnpm test:nightly
         env:
           AGENTOS_E2E_NETWORK: '1'

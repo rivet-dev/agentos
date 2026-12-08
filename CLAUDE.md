@@ -325,6 +325,15 @@ custom host-syscall imports. Treat that target as **native POSIX**;
 - Expensive runtime suites, cross-repo dispatches, real publish workflows,
   benchmarks, protocol fixture regeneration, and end-to-end sanity runs belong
   in the explicit expensive validation phase.
+- A test that compares agentOS with a real host program (a server such as
+  sshd, nghttpx or Git, or a native reference such as CPython or Vim) runs that
+  program in a pinned Docker image through `startDockerFixture` or
+  `runDockerFixtureCommand` from `@rivet-dev/agentos-test-harness/docker`,
+  never raw on the CI machine. Keep the Dockerfile under the owning package's
+  `test*/fixtures/docker/<name>/` (the CI prebuild globs that layout), pin the
+  base image by digest and packages by version or source SHA-256, and run the
+  reference as `hostUser()` with bind mounts at host paths. Missing Docker is a
+  hard failure, never a skip.
 - Tests that prove absence of a bound by saturating CPU, heap, fd/process/socket
   limits, or watchdog timeouts must be ignored/skipped by default with a clear
   reason. Fast tests where the configured safeguard fires should stay in the

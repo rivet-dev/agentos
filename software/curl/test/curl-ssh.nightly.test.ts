@@ -1,36 +1,44 @@
 import { beforeAll, afterAll, describe, it, expect } from 'vitest';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
-import { homedir, userInfo } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
-import type { ChildProcess } from 'node:child_process';
 import { connect } from 'node:net';
-import { payload, quote, unusedPort, startFixture, stopFixture, ready, withVm } from './fixtures/protocol-harness';
+import { startDockerFixture, type DockerFixture } from '@rivet-dev/agentos-test-harness';
+import { payload, quote, withVm } from './fixtures/protocol-harness';
+
+// Real OpenSSH runs in a pinned Docker image (fixtures/docker/sshd), never raw
+// on the host. The host directory is mounted at REMOTE_DIRECTORY and served as
+// user `agentos`, which carries this process's uid/gid.
+const REMOTE_DIRECTORY = '/srv/fixture';
 
 describe('curl real libssh2 SFTP/SCP parity', () => {
   let directory: string, port: number, fingerprint: string;
-  let server: ChildProcess;
+  let server: DockerFixture | undefined;
   let files: Record<string, Uint8Array>;
-  const username = userInfo().username;
-  const url = (scheme: string, file: string) => `${scheme}://127.0.0.1:${port}${directory}/${file}`;
+  const username = 'agentos';
+  const url = (scheme: string, file: string) => `${scheme}://127.0.0.1:${port}${REMOTE_DIRECTORY}/${file}`;
   const auth = () => `--user ${quote(username + ':')} --key /tmp/client_key --pubkey /tmp/client_key.pub --hostpubsha256 ${quote(fingerprint)}`;
   beforeAll(async () => {
-    // StrictModes validates every ancestor up to the user's home; /tmp is writable.
-    directory = mkdtempSync(join(homedir(), '.agentos-curl-ssh-'));
+    directory = mkdtempSync(join(tmpdir(), 'agentos-curl-ssh-'));
     writeFileSync(join(directory, 'payload'), payload);
-    port = await unusedPort(false);
-    server = startFixture(resolve(import.meta.dirname, 'fixtures/ssh-server.sh'), [directory, String(port)]);
-    await ready(server, async () => {
-      const publicKey = readFileSync(join(directory, 'host_key.pub'), 'utf8').trim().split(/\s+/)[1];
-      fingerprint = createHash('sha256').update(Buffer.from(publicKey, 'base64')).digest('base64');
-      // Readiness only needs the server's SSH banner. Host curl builds differ
-      // (libssh cannot pin a SHA-256 host key), and every guest test below
+    server = await startDockerFixture({
+      context: resolve(import.meta.dirname, 'fixtures/docker/sshd'),
+      label: 'sshd',
+      command: ['fixture-sshd'],
+      env: { FIXTURE_UID: String(process.getuid!()), FIXTURE_GID: String(process.getgid!()) },
+      mounts: [{ source: directory, target: REMOTE_DIRECTORY }],
+      publish: [{ port: 22 }],
+      // Readiness only needs the server's SSH banner; every guest test below
       // verifies the pinned host key itself.
-      await sshBanner(port);
+      ready: fixture => sshBanner(fixture.hostPort(22)),
     });
+    port = server.hostPort(22);
+    const publicKey = readFileSync(join(directory, 'host_key.pub'), 'utf8').trim().split(/\s+/)[1];
+    fingerprint = createHash('sha256').update(Buffer.from(publicKey, 'base64')).digest('base64');
     files = {'payload': payload, 'client_key': readFileSync(join(directory, 'client_key')), 'client_key.pub': readFileSync(join(directory, 'client_key.pub'))};
-  }, 40000);
-  afterAll(async () => { try { await stopFixture(server); } finally { if (directory) rmSync(directory, {recursive: true, force: true}); } });
+  }, 10 * 60_000);
+  afterAll(async () => { try { await server?.stop(); } finally { if (directory) rmSync(directory, {recursive: true, force: true}); } });
   for (const scheme of ['sftp', 'scp']) {
     it(`${scheme} downloads and uploads exact bytes with verified host key`, async () => withVm([port], files, false, async kernel => {
       const download = await kernel.exec(`curl -sS --max-time 5 ${auth()} -o /tmp/download ${quote(url(scheme, 'payload'))}`);
@@ -64,6 +72,8 @@ function sshBanner(port: number): Promise<void> {
     const socket = connect(port, '127.0.0.1');
     socket.setTimeout(1000, () => socket.destroy(new Error('SSH banner timed out')));
     socket.once('error', rejectBanner);
+    // Docker's port proxy accepts before sshd listens, then closes.
+    socket.once('close', () => rejectBanner(new Error('SSH fixture closed before its banner')));
     socket.once('data', (chunk) => {
       socket.destroy();
       if (chunk.toString('latin1').startsWith('SSH-')) resolveBanner();

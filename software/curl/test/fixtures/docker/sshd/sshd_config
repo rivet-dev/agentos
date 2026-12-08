@@ -1,0 +1,23 @@
+ListenAddress 0.0.0.0
+Port 22
+HostKey /etc/ssh/fixture_host_key
+PidFile /run/sshd.pid
+AuthorizedKeysFile /srv/fixture/authorized_keys
+AllowUsers agentos
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM no
+StrictModes yes
+PermitRootLogin prohibit-password
+AllowAgentForwarding no
+AllowTcpForwarding no
+X11Forwarding no
+PermitTunnel no
+PermitTTY no
+MaxAuthTries 2
+MaxSessions 4
+MaxStartups 4
+LoginGraceTime 5
+Subsystem sftp internal-sftp
+LogLevel INFO
