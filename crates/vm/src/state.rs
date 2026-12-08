@@ -93,6 +93,13 @@ pub(crate) struct DeferredGuestWait {
     pub(crate) kind: DeferredGuestWaitKind,
     pub(crate) reply: DirectHostReplyHandle,
     pub(crate) deadline: Option<Instant>,
+    /// Process-wait generation observed before the last probe. The wake task
+    /// notifies before it returns, so a changed generation (not the task's
+    /// JoinHandle) is the durable proof that a waited child changed state.
+    pub(crate) readiness_generation: u64,
+    /// Earliest deadline the wake task is armed for: the wait's own deadline
+    /// or the next ITIMER_REAL expiry.
+    pub(crate) wake_deadline: Option<Instant>,
     pub(crate) wake_task: Option<tokio::task::JoinHandle<()>>,
 }
 
