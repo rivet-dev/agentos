@@ -537,6 +537,11 @@ export class SidecarKernelProxy {
 	private readonly signalRefreshes = new Map<number, Promise<void>>();
 	private sidecarProcessSnapshot: SidecarProcessSnapshotEntry[] = [];
 	private processSnapshotRefresh: Promise<void> | null = null;
+	// Signal state and the sidecar process snapshot are advisory caches. Until a
+	// caller reads one, launches, output, and exits do not query the sidecar for it.
+	// Once set, a flag stays set for the life of this VM.
+	private signalStateRead = false;
+	private processSnapshotRead = false;
 	private readonly observedProcessStartTimes = new Map<string, number>();
 	private readonly rootView: VirtualFileSystem;
 	private zombieTimerCountValue = 0;
@@ -1599,10 +1604,15 @@ export class SidecarKernelProxy {
 		return this.snapshotProcessTopology(retained).map((record) => record.info);
 	}
 
-	/** Internal, host-side topology; never part of the guest or public DTO wire. */
+	/**
+	 * Internal, host-side topology; never part of the guest or public DTO wire.
+	 * The first call in a VM returns only tracked processes, because the
+	 * sidecar snapshot refreshes only after a caller has read it.
+	 */
 	snapshotProcessTopology(
 		retained?: ReadonlyMap<string, TrackedProcessSnapshot>,
 	): ProcessForestRecord<ProcessInfo>[] {
+		this.processSnapshotRead = true;
 		return this.buildProcessSnapshot(true, retained);
 	}
 
@@ -1613,6 +1623,7 @@ export class SidecarKernelProxy {
 		if (this.disposed) {
 			throw new Error("not_ready: cannot snapshot processes on a disposed VM");
 		}
+		this.processSnapshotRead = true;
 		await this.refreshProcessSnapshot();
 		return this.buildProcessSnapshot(false, retained);
 	}
@@ -1653,6 +1664,7 @@ export class SidecarKernelProxy {
 	}
 
 	getSignalState(pid: number): KernelSignalState {
+		this.signalStateRead = true;
 		const entry = this.trackedProcesses.get(pid);
 		if (entry) this.scheduleSignalStateRefresh(entry);
 		return this.signalStates.get(pid) ?? { handlers: new Map() };
@@ -1660,6 +1672,7 @@ export class SidecarKernelProxy {
 
 	private scheduleSignalStateRefresh(entry: TrackedProcessEntry): void {
 		if (
+			!this.signalStateRead ||
 			this.disposed ||
 			entry.exitCode !== null ||
 			this.trackedProcesses.get(entry.pid) !== entry
@@ -1741,7 +1754,7 @@ export class SidecarKernelProxy {
 	}
 
 	private async refreshProcessSnapshot(): Promise<void> {
-		if (this.disposed) return;
+		if (this.disposed || !this.processSnapshotRead) return;
 		if (this.processSnapshotRefresh !== null) {
 			await this.processSnapshotRefresh;
 			return;
