@@ -11307,7 +11307,7 @@ where
         chunk: Vec<u8>,
         reservation: Option<PendingExecutionEventReservation>,
         stdout: bool,
-    ) -> Result<(), VmError> {
+    ) -> Result<bool, VmError> {
         let mut child_path = current_process_path.to_vec();
         child_path.push(child_process_id);
         let missing_child = || javascript_child_process_gone_error(process_id, &child_path);
@@ -11340,7 +11340,7 @@ where
         };
         if written >= chunk.len() {
             drop(reservation);
-            return Ok(());
+            return Ok(true);
         }
 
         let remaining = chunk[written..].to_vec();
@@ -11364,7 +11364,8 @@ where
             .child_processes
             .get_mut(child_process_id)
             .ok_or_else(&missing_child)?;
-        child.requeue_pending_execution_event(PolledExecutionEvent::unreserved(event))
+        child.requeue_pending_execution_event(PolledExecutionEvent::unreserved(event))?;
+        Ok(false)
     }
 
     fn route_descendant_output_to_parent(
@@ -12366,7 +12367,7 @@ where
                         current_process_path,
                         child_process_id,
                     ) {
-                        self.write_host_function_descendant_guest_descriptor(
+                        if self.write_host_function_descendant_guest_descriptor(
                             vm_id,
                             process_id,
                             current_process_path,
@@ -12375,7 +12376,14 @@ where
                             chunk,
                             reservation,
                             true,
-                        )?;
+                        )? {
+                            // The chunk consumed this event without routing
+                            // one. The producer's coalesced wake may already
+                            // be spent, so keep draining: the exit can be
+                            // queued right behind its output.
+                            internal_work += 1;
+                            continue;
+                        }
                         return Ok(Value::Null);
                     }
                     if let Some(slot) = claimed_reservation.as_deref_mut() {
@@ -12468,7 +12476,7 @@ where
                         current_process_path,
                         child_process_id,
                     ) {
-                        self.write_host_function_descendant_guest_descriptor(
+                        if self.write_host_function_descendant_guest_descriptor(
                             vm_id,
                             process_id,
                             current_process_path,
@@ -12477,7 +12485,14 @@ where
                             chunk,
                             reservation,
                             false,
-                        )?;
+                        )? {
+                            // The chunk consumed this event without routing
+                            // one. The producer's coalesced wake may already
+                            // be spent, so keep draining: the exit can be
+                            // queued right behind its output.
+                            internal_work += 1;
+                            continue;
+                        }
                         return Ok(Value::Null);
                     }
                     if let Some(slot) = claimed_reservation.as_deref_mut() {
@@ -13602,6 +13617,92 @@ pub(super) mod child_event_claim_tests {
                     [ActiveExecutionEvent::Stdout(bytes), ActiveExecutionEvent::Exited(0)]
                         if bytes == b"child-output"
                 ));
+            })
+            .await;
+    }
+
+    /// A host function's output and exit are produced back to back, so one
+    /// coalesced wake can cover both. Writing the output to the WASM parent's
+    /// redirected descriptor consumes an event without routing one; the same
+    /// turn must still deliver the queued exit, or a shell waiting on the
+    /// child stays blocked until an unrelated event wakes the pump.
+    #[tokio::test(flavor = "current_thread")]
+    async fn host_function_exit_after_redirected_output_completes_in_one_turn() {
+        use agentos_vm_kernel::fd_table::{O_CREAT, O_TRUNC, O_WRONLY};
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (mut sidecar, vm_id) =
+                    sidecar_with_test_vm(agentos_driver_tokio::DEFAULT_PROTOCOL_MAX_PROCESS_EVENTS)
+                        .await;
+                let root_id = String::from("wasm-shell");
+                let child_id = String::from("host-function");
+                let output = b"{\"ok\":true}".to_vec();
+                let child_pid = {
+                    let mut vm = sidecar.vms.get_mut(&vm_id).expect("test VM");
+                    let mut root = host_function_process(&mut vm, "WASM shell", None);
+                    root.runtime = GuestRuntimeKind::WebAssembly;
+                    if let ActiveExecution::HostFunction(execution) = &mut root.execution {
+                        execution.descendant_output_ownership =
+                            DescendantOutputOwnership::GuestDescriptors;
+                    }
+                    let mut child =
+                        host_function_process(&mut vm, "host function", Some(root.kernel_pid));
+                    let child_pid = child.kernel_pid;
+                    let fd = vm
+                        .kernel
+                        .fd_open(
+                            EXECUTION_DRIVER_NAME,
+                            child_pid,
+                            "/tmp/host-function-output.json",
+                            O_WRONLY | O_CREAT | O_TRUNC,
+                            Some(0o644),
+                        )
+                        .expect("open redirected stdout");
+                    vm.kernel
+                        .fd_dup2(EXECUTION_DRIVER_NAME, child_pid, fd, 1)
+                        .expect("redirect stdout");
+                    child
+                        .queue_pending_execution_event(ActiveExecutionEvent::Stdout(output.clone()))
+                        .expect("queue host function output");
+                    child
+                        .queue_pending_execution_event(ActiveExecutionEvent::Exited(0))
+                        .expect("queue host function exit");
+                    root.child_processes.insert(child_id.clone(), child);
+                    vm.active_processes.insert(root_id.clone(), root);
+                    child_pid
+                };
+
+                let mut host = Vec::new();
+                let mut bridge = Vec::new();
+                sidecar
+                    .pump_child_process_events_nowait(&vm_id, &mut host, &mut bridge, 8)
+                    .expect("pump host function child");
+
+                let mut vm = sidecar.vms.get_mut(&vm_id).expect("test VM");
+                assert_eq!(
+                    vm.kernel
+                        .read_file("/tmp/host-function-output.json")
+                        .expect("read redirected output"),
+                    output
+                );
+                let pending = vm
+                    .active_processes
+                    .get(&root_id)
+                    .and_then(|root| root.child_processes.get(&child_id))
+                    .map(|child| child.pending_execution_events.len())
+                    .unwrap_or(0);
+                assert_eq!(
+                    pending, 0,
+                    "the exit queued behind redirected output must not wait for another wake"
+                );
+                let child = vm.kernel.list_processes().remove(&child_pid);
+                assert!(
+                    child
+                        .as_ref()
+                        .is_none_or(|child| child.exit_code == Some(0)),
+                    "the child exit must reach the kernel for the parent's waitpid: {:?}",
+                    child.map(|child| child.status)
+                );
             })
             .await;
     }
