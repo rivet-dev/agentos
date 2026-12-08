@@ -1687,6 +1687,7 @@ fn production_execution_lifecycle_is_runtime_neutral_and_delegated() {
             && compact.contains("self.backend().set_paused(paused)")
             && compact.contains("self.backend_mut().write_stdin(bytes)")
             && compact.contains("self.backend_mut().close_stdin()")
+            && compact.contains("self.backend().signal_handler_nesting()")
             && compact.contains(
                 "self.backend().deliver_signal_checkpoint(identity,signal,delivery_token,flags,thread_id)"
             ),
@@ -1698,6 +1699,7 @@ fn production_execution_lifecycle_is_runtime_neutral_and_delegated() {
         "fn set_paused(",
         "fn write_stdin(",
         "fn close_stdin(",
+        "fn signal_handler_nesting(",
         "fn deliver_signal_checkpoint(",
     ] {
         assert!(
@@ -1725,8 +1727,11 @@ fn production_execution_lifecycle_is_runtime_neutral_and_delegated() {
             "common runtime controls must not branch on executor semantic {executor_semantic}"
         );
     }
+    // A serial-handler backend defers only while its own delivery is still
+    // running; the deferral is a declared capability, not an executor branch.
     assert!(
-        controls.contains("if controls.checkpoint {")
+        controls.contains("if controls.checkpoint && !serial_handler_running {")
+            && controls.contains("ExecutionBackend::signal_handler_nesting(&self.execution)")
             && controls.contains("deliver_signal_checkpoint("),
         "every backend, including compatibility WASM, must enter the kernel-owned signal checkpoint path"
     );

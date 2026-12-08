@@ -1762,6 +1762,18 @@ impl ProcessTable {
             .transpose()
     }
 
+    /// Whether a thread has claimed a signal delivery it has not yet ended.
+    pub fn signal_delivery_in_progress(&self, pid: u32, thread_id: u32) -> ProcessResult<bool> {
+        let state = self.inner.lock_state();
+        let record = state
+            .entries
+            .get(&pid)
+            .ok_or_else(|| ProcessTableError::no_such_process(pid))?;
+        Ok(!signal_thread(record, pid, thread_id)?
+            .signal_deliveries
+            .is_empty())
+    }
+
     pub fn end_signal_delivery(&self, pid: u32, token: u64) -> ProcessResult<()> {
         self.end_signal_delivery_for_thread(pid, MAIN_SIGNAL_THREAD_ID, token)
     }
@@ -3136,6 +3148,71 @@ mod tests {
         table
             .end_signal_delivery(10, first.token)
             .expect("end outer delivery");
+    }
+
+    #[test]
+    fn ending_a_delivery_requeues_a_signal_left_pending_while_it_ran() {
+        let table = ProcessTable::with_zombie_ttl(Duration::from_secs(3600));
+        let endpoint = endpoint();
+        table.register(
+            10,
+            "test",
+            "signals",
+            Vec::new(),
+            context(0),
+            endpoint.clone(),
+        );
+        for signal in [SIGPIPE, SIGTERM] {
+            table
+                .signal_action(
+                    10,
+                    signal,
+                    Some(SignalAction {
+                        disposition: SignalDisposition::User,
+                        ..SignalAction::DEFAULT
+                    }),
+                )
+                .expect("install caught action");
+        }
+        assert!(!table
+            .signal_delivery_in_progress(10, MAIN_SIGNAL_THREAD_ID)
+            .expect("idle delivery state"));
+        table.kill(10, SIGPIPE).expect("queue first signal");
+        let first = table
+            .begin_signal_delivery(10)
+            .expect("claim first signal")
+            .expect("first delivery");
+        assert!(table
+            .signal_delivery_in_progress(10, MAIN_SIGNAL_THREAD_ID)
+            .expect("running delivery state"));
+        endpoint.take_controls();
+
+        // A serial guest leaves the second signal pending rather than
+        // claiming a nested delivery while the first handler runs.
+        table.kill(10, SIGTERM).expect("queue second signal");
+        assert_eq!(
+            endpoint.take_controls(),
+            vec![ProcessControlRequest::Checkpoint]
+        );
+        table
+            .end_signal_delivery(10, first.token)
+            .expect("end first delivery");
+        assert!(!table
+            .signal_delivery_in_progress(10, MAIN_SIGNAL_THREAD_ID)
+            .expect("ended delivery state"));
+        assert_eq!(
+            endpoint.take_controls(),
+            vec![ProcessControlRequest::Checkpoint],
+            "ending the delivery must wake the runtime for the pending signal"
+        );
+        let second = table
+            .begin_signal_delivery(10)
+            .expect("claim second signal")
+            .expect("second delivery");
+        assert_eq!(second.signal, SIGTERM);
+        table
+            .end_signal_delivery(10, second.token)
+            .expect("end second delivery");
     }
 
     #[test]
