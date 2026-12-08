@@ -19,7 +19,7 @@ function fixture({failurePhase,allowExit=true,exitCode=null,signal='SIGKILL',sha
   const module={exports:{}};modules.set(name,module.exports);
   const context={module,console,process:{...process,env:{...process.env,AGENTOS_SIDECAR_BIN:'/injected-never-executed'}},URL,Error,AggregateError,Promise,AbortController,Buffer,Uint8Array,TextEncoder,TextDecoder,setTimeout,clearTimeout,performance,require(specifier){
    if(specifier.startsWith('node:'))return nativeRequire(specifier);
-   if(specifier==='./binary.js')return {resolvePublishedSidecarBinary(){return '/injected-never-executed';}};
+   if(specifier==='./binary.js')return {resolvePublishedSidecarBinary(){return '/injected-never-executed';},async resolveSidecarBinary(){return '/injected-never-executed';}};
    const local=specifier.replace(/^\.\//,'').replace(/\.js$/,'');
    if(codes.has(local))return load(local);
    return {};

@@ -21,9 +21,12 @@ export const PLATFORMS: ReadonlyArray<Platform> = [
 export const GATED_PLATFORM = PLATFORMS[0];
 
 /**
- * Packages always resolved from the registry's `latest`, on every side. The
- * publish step injects the per-platform sidecar binaries, which a workspace
- * pack can't reproduce. The `native` check measures those binaries.
+ * Packages never packed from the checkout. The sidecar meta package is the
+ * optional offline bundle whose per-platform binaries the publish step injects,
+ * which a workspace pack can't reproduce; the `native` check measures that
+ * binary. `@rivet-dev/agentos` downloads it on first use and does not depend on
+ * the bundle, so the version under test never resolves it. A base packed before
+ * that change still depends on it, and resolves it from the registry's `latest`.
  */
 export const REGISTRY_PINNED = ["@rivet-dev/agentos-sidecar"];
 
@@ -57,7 +60,8 @@ export const ASSET_SEEDS: ReadonlyArray<AssetSeed> = [
 
 /**
  * Fresh install size caps on the gated platform, in bytes: the size measured
- * on 2026-10-20 plus 20% headroom. Each includes the 144 MB sidecar binary.
+ * on 2026-10-20 plus 20% headroom. They predate the on-demand sidecar download,
+ * so they still allow for a 144 MB sidecar binary the install no longer has.
  */
 export const BUDGETS: Record<string, number> = {
 	"@rivet-dev/agentos": 550 * 1024 ** 2,

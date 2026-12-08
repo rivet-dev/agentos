@@ -5,7 +5,8 @@ import { lstat, mkdir, readFile, readdir, rename, writeFile } from "node:fs/prom
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { NpmPackage } from "./npm.ts";
-import type { Package } from "./packages.ts";
+import { type Package, sidecarPlatforms } from "./packages.ts";
+import { assertSidecarChecksums } from "./sidecar-assets.ts";
 
 const run = promisify(execFile);
 const maxPackages = 64;
@@ -61,6 +62,12 @@ export async function preparePackedNpm(
 ): Promise<void> {
 	if (packages.length === 0 || packages.length > maxPackages) {
 		throw new Error(`Expected 1 to ${maxPackages} npm packages`);
+	}
+	const core = packages.find((pkg) => pkg.name === "@rivet-dev/agentos");
+	if (core) {
+		// The package downloads its sidecar on first use and verifies it only
+		// against these checksums, so it must never ship without them.
+		await assertSidecarChecksums(join(core.dir, "sidecar-checksums.json"), version, sidecarPlatforms());
 	}
 	const out = resolve(directory);
 	await mkdir(out);

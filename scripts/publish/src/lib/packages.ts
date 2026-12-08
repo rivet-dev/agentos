@@ -3,10 +3,12 @@
  *
  * Discovery order matters: platform-specific packages are returned first so
  * they land on npm before the meta package that lists them as
- * `optionalDependencies`. The sidecar meta packages users install resolve the
- * platform-specific binary package for the current host at install time via npm
+ * `optionalDependencies`. `@rivet-dev/agentos` does not depend on either: it
+ * downloads its verified sidecar on first use. Users who need an offline or
+ * air-gapped install add the `@rivet-dev/agentos-sidecar` bundle, which
+ * resolves the platform package for the current host via npm
  * `os`/`cpu`/`libc`, so those platform packages must exist on the registry
- * before anyone installs the meta.
+ * before anyone installs the bundle.
  */
 import { execSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";

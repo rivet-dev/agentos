@@ -34,11 +34,15 @@ afterEach(() => {
 });
 
 describe("@rivet-dev/agentos package contents", () => {
-	it("ships dist and README but not the loose WASM command binaries", () => {
+	it("ships dist, README and sidecar checksums but not the loose WASM command binaries", () => {
 		const manifest = JSON.parse(
 			readFileSync(new URL("../package.json", import.meta.url), "utf8"),
 		) as { files: string[] };
-		expect(manifest.files).toEqual(["dist", "README.md"]);
+		expect(manifest.files).toEqual([
+			"sidecar-checksums.json",
+			"dist",
+			"README.md",
+		]);
 	});
 
 	it("accepts complete default software staging", () => {

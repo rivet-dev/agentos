@@ -17,7 +17,7 @@ async function fixture({runtime,bootstrapFails=false}={}) {
  const sourceProcess={...process,env:{...process.env,AGENTOS_SIDECAR_BIN:'/injected-never-executed'},on(){return this;}};
  const context={module:{exports:{}},console:{...console,error(...args){logs.push(args);}},process:sourceProcess,URL,Error,AggregateError,Promise,AbortController,Buffer,setTimeout,clearTimeout,require(name){
   if(name==='./sidecar/rpc-client.js')return {SidecarProcess:{spawn(){return client;}}};
-  if(name==='./sidecar/binary.js')return {resolvePublishedSidecarBinary(){return '/injected-never-executed';}};
+  if(name==='./sidecar/binary.js')return {resolvePublishedSidecarBinary(){return '/injected-never-executed';},async resolveSidecarBinary(){return '/injected-never-executed';}};
   if(name.startsWith('node:'))return nativeRequire(name);return {};
  }};
  vm.runInNewContext(code,context);const api=context.module.exports;

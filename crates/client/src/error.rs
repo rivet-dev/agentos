@@ -183,6 +183,12 @@ pub enum ClientError {
     /// `SidecarProcessExited`. Create a new VM to continue.
     #[error("sidecar exited: {0}")]
     SidecarExited(String),
+
+    /// The `agentos-sidecar` binary could not be resolved, downloaded, or verified. Parity with
+    /// TypeScript `SidecarBinaryError`: `code` uses the same names, and the message names the
+    /// option or environment variable that fixes it.
+    #[error("sidecar binary [{code}]: {message}")]
+    SidecarBinary { code: String, message: String },
 }
 
 impl From<TransportError> for ClientError {
@@ -306,7 +312,8 @@ impl ClientError {
             | ClientError::SoftwareNotFound(_)
             | ClientError::Transport(_)
             | ClientError::Sidecar(_)
-            | ClientError::SidecarExited(_) => self.to_string(),
+            | ClientError::SidecarExited(_)
+            | ClientError::SidecarBinary { .. } => self.to_string(),
         }
     }
 }

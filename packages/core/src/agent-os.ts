@@ -83,7 +83,7 @@ import {
 	getSandboxDisposeHooks,
 	resolveSandboxOptions,
 } from "./sandbox.js";
-import { resolvePublishedSidecarBinary } from "./sidecar/binary.js";
+import { resolveSidecarBinary } from "./sidecar/binary.js";
 import { findCargoBinary, resolveCargoBinary } from "./sidecar/cargo.js";
 import { SidecarRejectedError } from "./sidecar-errors.js";
 import type { CreateVmConfig, VmUserConfig } from "./vm-config.js";
@@ -1211,14 +1211,14 @@ function convertSidecarRootSnapshotEntries(
 	});
 }
 
-function ensureSidecarBinary(): string {
+async function ensureSidecarBinary(): Promise<string> {
 	// A published install has no in-repo Cargo workspace to build from: resolve
-	// the prebuilt platform binary (or the AGENTOS_SIDECAR_BIN override).
+	// the override, an installed platform package, or a verified download.
 	if (
 		process.env.AGENTOS_SIDECAR_BIN ||
 		!existsSync(join(REPO_ROOT, "Cargo.toml"))
 	) {
-		return resolvePublishedSidecarBinary();
+		return resolveSidecarBinary();
 	}
 	if (
 		ensuredSidecarBinary &&
@@ -6275,10 +6275,21 @@ function ensureSharedSidecarNativeProcess(
 	const state = getSidecarState(sidecar);
 	if (!state.nativeProcess) {
 		ensureSidecarProcessExitCleanup();
-		state.nativeProcess = (async () => {
+		// Assigned before the first await below can observe it.
+		let pending!: Promise<SharedSidecarNativeProcess>;
+		pending = (async () => {
+			let command: string;
+			try {
+				command = await ensureSidecarBinary();
+			} catch (error) {
+				// Nothing was spawned. A later acquisition retries resolution, for
+				// example after a transient sidecar download failure.
+				if (state.nativeProcess === pending) state.nativeProcess = undefined;
+				throw error;
+			}
 			const client = SidecarProcess.spawn({
 				cwd: REPO_ROOT,
-				command: ensureSidecarBinary(),
+				command,
 				args: sidecarRuntimeArgs(state.runtime),
 			});
 			// Track the child immediately — BEFORE the handshake await — so a
@@ -6325,6 +6336,8 @@ function ensureSharedSidecarNativeProcess(
 				throw error;
 			}
 		})();
+		state.nativeProcess = pending;
+		return pending;
 	}
 	return state.nativeProcess;
 }

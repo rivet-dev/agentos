@@ -473,6 +473,14 @@ jobs:
             cp "$agent_bin" "${agent_dest}/agentos-sidecar"
             chmod +x "${agent_dest}/agentos-sidecar"
           done
+      # @rivet-dev/agentos downloads its sidecar on first use and verifies it
+      # against these checksums; the platform packages stay for offline installs.
+      - name: Embed sidecar checksums
+        env:
+          VERSION: ${{ needs.context.outputs.version }}
+        run: |
+          pnpm --filter=publish exec tsx src/ci/bin.ts sidecar-checksums \
+            --artifacts "$GITHUB_WORKSPACE/artifacts" --version "$VERSION"
       - name: Bump package versions for build
         env:
           VERSION: ${{ needs.context.outputs.version }}
@@ -516,8 +524,82 @@ jobs:
           compression-level: 0
           retention-days: 1
 
+  # The npm packages download these assets on first use, so they must be
+  # served before any package that pins their checksums is published. This
+  # runs for previews too: a preview package downloads its own build.
+  sidecar-assets:
+    needs: [context, build-sidecar, build-sidecar-darwin]
+    name: Upload sidecar assets
+    if: ${{ !cancelled() && needs.build-sidecar.result == 'success' && needs.build-sidecar-darwin.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile --filter=publish --filter=@rivet-dev/agentos-toolchain
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: sidecar-*
+          path: artifacts
+      - name: Stage release assets
+        env:
+          VERSION: ${{ needs.context.outputs.version }}
+        run: |
+          set -euo pipefail
+          pnpm --filter=publish exec tsx src/ci/bin.ts stage-sidecar-assets \
+            --artifacts "$GITHUB_WORKSPACE/artifacts" --output "$GITHUB_WORKSPACE/release-assets" --version "$VERSION"
+          if [ -d crates/executor-v8-runtime/assets/pyodide ]; then
+            mkdir -p release-assets/pyodide
+            cp -R crates/executor-v8-runtime/assets/pyodide/. release-assets/pyodide/
+          fi
+      # Published packages pin these checksums. A re-run whose rebuilt binaries
+      # differ must not replace the assets an existing npm version downloads.
+      - name: Refuse to replace assets of a published version
+        env:
+          VERSION: ${{ needs.context.outputs.version }}
+        run: |
+          set -euo pipefail
+          if npm view "@rivet-dev/agentos@${VERSION}" version >/dev/null 2>&1; then
+            curl --fail --silent --show-error --retry 3 \
+              "https://releases.rivet.dev/agent-os/${VERSION}/sidecar/SHA256SUMS" -o "$RUNNER_TEMP/published.sums"
+            if ! cmp -s "$RUNNER_TEMP/published.sums" release-assets/SHA256SUMS; then
+              echo "::error::@rivet-dev/agentos@${VERSION} is published and pins different sidecar checksums; cut a new version."
+              exit 1
+            fi
+          fi
+      - name: Upload sidecar assets to R2
+        env:
+          R2_RELEASES_ACCESS_KEY_ID: ${{ secrets.R2_RELEASES_ACCESS_KEY_ID }}
+          R2_RELEASES_SECRET_ACCESS_KEY: ${{ secrets.R2_RELEASES_SECRET_ACCESS_KEY }}
+          VERSION: ${{ needs.context.outputs.version }}
+          SHA: ${{ needs.context.outputs.sha }}
+          LATEST: ${{ needs.context.outputs.latest }}
+          TRIGGER: ${{ needs.context.outputs.trigger }}
+        run: |
+          set -euo pipefail
+          test -n "$R2_RELEASES_ACCESS_KEY_ID"
+          test -n "$R2_RELEASES_SECRET_ACCESS_KEY"
+          latest=false
+          if [ "$TRIGGER" = "release" ]; then latest="$LATEST"; fi
+          pnpm --filter=publish exec tsx src/ci/bin.ts upload-r2 \
+            --source "$GITHUB_WORKSPACE/release-assets" --sha "$SHA"
+          pnpm --filter=publish exec tsx src/ci/bin.ts copy-r2 \
+            --sha "$SHA" --version "$VERSION" --latest "$latest"
+          curl --fail --silent --show-error --head --retry 6 --retry-delay 5 --retry-all-errors \
+            "https://releases.rivet.dev/agent-os/${VERSION}/sidecar/agentos-sidecar-x86_64-unknown-linux-gnu" >/dev/null
+          if [ "$latest" = "true" ]; then
+            curl --fail --silent --show-error --head --retry 6 --retry-delay 5 --retry-all-errors \
+              "https://releases.rivet.dev/agent-os/latest/sidecar/agentos-sidecar-x86_64-unknown-linux-gnu" >/dev/null
+          fi
+
   publish-npm:
-    needs: [context, prepare-npm]
+    needs: [context, prepare-npm, sidecar-assets]
     name: Publish npm
     runs-on: ubuntu-latest
     permissions:
@@ -585,9 +667,9 @@ jobs:
           fi
 
   release-assets:
-    needs: [context, build-sidecar, build-sidecar-darwin, publish-npm, publish-software-mirror]
+    needs: [context, build-sidecar, build-sidecar-darwin, sidecar-assets, publish-npm, publish-software-mirror]
     name: Release assets
-    if: ${{ !cancelled() && needs.context.outputs.trigger == 'release' && needs.build-sidecar.result == 'success' && needs.build-sidecar-darwin.result == 'success' && needs.publish-npm.result == 'success' && needs.publish-software-mirror.result == 'success' }}
+    if: ${{ !cancelled() && needs.context.outputs.trigger == 'release' && needs.build-sidecar.result == 'success' && needs.build-sidecar-darwin.result == 'success' && needs.sidecar-assets.result == 'success' && needs.publish-npm.result == 'success' && needs.publish-software-mirror.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -612,18 +694,8 @@ jobs:
           VERSION: ${{ needs.context.outputs.version }}
         run: |
           set -euo pipefail
-          declare -A PLATFORM_TARGET=(
-            [linux-x64-gnu]=x86_64-unknown-linux-gnu
-            [linux-arm64-gnu]=aarch64-unknown-linux-gnu
-            [darwin-x64]=x86_64-apple-darwin
-            [darwin-arm64]=aarch64-apple-darwin
-          )
-          mkdir -p release-assets
-          for p in $SIDECAR_PLATFORMS; do
-            target="${PLATFORM_TARGET[$p]}"
-            cp "artifacts/sidecar-${p}/agentos-sidecar" "release-assets/agentos-sidecar-${target}"
-          done
-          chmod +x release-assets/agentos-sidecar-*
+          pnpm --filter=publish exec tsx src/ci/bin.ts stage-sidecar-assets \
+            --artifacts "$GITHUB_WORKSPACE/artifacts" --output "$GITHUB_WORKSPACE/release-assets" --version "$VERSION"
           if [ -d crates/executor-v8-runtime/assets/pyodide ]; then
             mkdir -p release-assets/pyodide
             cp -R crates/executor-v8-runtime/assets/pyodide/. release-assets/pyodide/
@@ -646,28 +718,6 @@ jobs:
           find release-assets -maxdepth 1 -type f -print0 | xargs -0 gh release upload "v${VERSION}" --clobber
           if [ -d release-assets/pyodide ]; then
             find release-assets/pyodide -maxdepth 1 -type f -print0 | xargs -0 gh release upload "v${VERSION}" --clobber
-          fi
-      - name: Upload release assets to R2
-        if: ${{ needs.context.outputs.trigger == 'release' }}
-        env:
-          R2_RELEASES_ACCESS_KEY_ID: ${{ secrets.R2_RELEASES_ACCESS_KEY_ID }}
-          R2_RELEASES_SECRET_ACCESS_KEY: ${{ secrets.R2_RELEASES_SECRET_ACCESS_KEY }}
-          VERSION: ${{ needs.context.outputs.version }}
-          SHA: ${{ needs.context.outputs.sha }}
-          LATEST: ${{ needs.context.outputs.latest }}
-        run: |
-          set -euo pipefail
-          test -n "$R2_RELEASES_ACCESS_KEY_ID"
-          test -n "$R2_RELEASES_SECRET_ACCESS_KEY"
-          pnpm --filter=publish exec tsx src/ci/bin.ts upload-r2 \
-            --source "$GITHUB_WORKSPACE/release-assets" --sha "$SHA"
-          pnpm --filter=publish exec tsx src/ci/bin.ts copy-r2 \
-            --sha "$SHA" --version "$VERSION" --latest "$LATEST"
-          curl --fail --silent --show-error --head --retry 6 --retry-delay 5 --retry-all-errors \
-            "https://releases.rivet.dev/agent-os/${VERSION}/sidecar/agentos-sidecar-x86_64-unknown-linux-gnu" >/dev/null
-          if [ "$LATEST" = "true" ]; then
-            curl --fail --silent --show-error --head --retry 6 --retry-delay 5 --retry-all-errors \
-              "https://releases.rivet.dev/agent-os/latest/sidecar/agentos-sidecar-x86_64-unknown-linux-gnu" >/dev/null
           fi
 
   publish-crates:
@@ -698,6 +748,16 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-x86_64-unknown-linux-gnu-rusty-v8-
       - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: sidecar-*
+          path: artifacts
+      - name: Embed sidecar checksums
+        env:
+          VERSION: ${{ needs.context.outputs.version }}
+        run: |
+          pnpm --filter=publish exec tsx src/ci/bin.ts sidecar-checksums \
+            --artifacts "$GITHUB_WORKSPACE/artifacts" --version "$VERSION"
       - name: Stage crates for publish
         env:
           VERSION: ${{ needs.context.outputs.version }}

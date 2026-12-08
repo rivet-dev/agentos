@@ -8,6 +8,15 @@ description: "Use the generated client for the native agentOS actor's actions, e
 credentials for your deployment. The factory loads its hosted transport only
 when called.
 
+`rivetkit` is an optional peer dependency, so embedded-only installs do not
+include it. Install it next to `@rivet-dev/agentos` to use the hosted client:
+
+```bash
+npm install @rivet-dev/agentos rivetkit
+```
+
+Without it, `createAgentOsClient` throws `HostedTransportUnavailableError`.
+
 <CodeSnippet file="examples/hosted/quickstart.ts" region="quickstart" />
 
 ## Action groups

@@ -12,7 +12,7 @@ function fixture(client) {
  const sourceProcess={...process,env:{...process.env,AGENTOS_SIDECAR_BIN:'/injected-never-executed'},on(){return this;}};
  const context={module:{exports:{}},console,process:sourceProcess,URL,Error,AggregateError,Promise,AbortController,Buffer,setTimeout,clearTimeout,require(name){
   if(name==='./sidecar/rpc-client.js')return {SidecarProcess:{spawn(){return client;}}};
-  if(name==='./sidecar/binary.js')return {resolvePublishedSidecarBinary(){return '/injected-never-executed';}};
+  if(name==='./sidecar/binary.js')return {resolvePublishedSidecarBinary(){return '/injected-never-executed';},async resolveSidecarBinary(){return '/injected-never-executed';}};
   if(name.startsWith('node:'))return nativeRequire(name);
   return {};
  }};

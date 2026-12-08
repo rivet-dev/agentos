@@ -23,9 +23,6 @@ use crate::transport::SidecarProcess;
 /// Maximum shared sidecar pool entries retained process-wide.
 const SHARED_SIDECAR_POOL_LIMIT: usize = 1024;
 
-/// Env var that overrides the Agent OS wrapper sidecar binary path.
-const AGENTOS_SIDECAR_BIN_ENV: &str = "AGENTOS_SIDECAR_BIN";
-
 static SHARED_SIDECAR_PACKAGE_CACHE: OnceCell<crate::software::ProcessPackageCacheOptions> =
     OnceCell::new();
 
@@ -358,9 +355,9 @@ impl AgentOsSidecar {
 
         let mut args = sidecar_spawn_args()?;
         args.extend(self.runtime_args.iter().cloned());
-        let transport =
-            SidecarProcess::spawn_with_args(Some(self.resolved_sidecar_binary_path()), args)
-                .await?;
+        let binary =
+            crate::sidecar_binary::resolve_sidecar_binary(self.sidecar_binary_path.clone()).await?;
+        let transport = SidecarProcess::spawn_with_args(Some(binary), args).await?;
         // Retain ownership before the authentication await, so errors or
         // cancellation cannot orphan a child that holds the cache directory.
         *self.live_transport.lock() = Some(transport.clone());
@@ -564,13 +561,6 @@ impl AgentOsSidecar {
             closed: AtomicBool::new(false),
             lease,
         })
-    }
-
-    fn resolved_sidecar_binary_path(&self) -> String {
-        self.sidecar_binary_path
-            .clone()
-            .or_else(|| std::env::var(AGENTOS_SIDECAR_BIN_ENV).ok())
-            .unwrap_or_else(|| "agentos-sidecar".to_string())
     }
 
     /// Snapshot the sidecar's current state. SYNC.
@@ -1308,10 +1298,6 @@ mod tests {
         owner.dispose().await.unwrap();
     }
 
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
     #[tokio::test]
     async fn disconnected_shared_owner_is_reaped_before_pool_replacement() {
         let pool = format!("reap-before-replace-{}", Uuid::new_v4());
@@ -1481,59 +1467,6 @@ mod tests {
         ));
         sidecar.state.store(state.as_u8(), Ordering::SeqCst);
         sidecar
-    }
-
-    #[test]
-    fn sidecar_binary_path_prefers_explicit_wrapper_path() {
-        let _guard = ENV_LOCK.lock().expect("env lock");
-        let previous = std::env::var(AGENTOS_SIDECAR_BIN_ENV).ok();
-        std::env::set_var(AGENTOS_SIDECAR_BIN_ENV, "/tmp/from-env");
-        let sidecar = AgentOsSidecar::new(
-            "explicit-test",
-            AgentOsSidecarPlacement::Explicit {
-                sidecar_id: "explicit-test".to_string(),
-            },
-            None,
-            Some("/tmp/from-config".to_string()),
-        );
-
-        assert_eq!(sidecar.resolved_sidecar_binary_path(), "/tmp/from-config");
-
-        restore_env(AGENTOS_SIDECAR_BIN_ENV, previous);
-    }
-
-    #[test]
-    fn sidecar_binary_path_uses_agent_os_env_fallback() {
-        let _guard = ENV_LOCK.lock().expect("env lock");
-        let previous = std::env::var(AGENTOS_SIDECAR_BIN_ENV).ok();
-        std::env::set_var(AGENTOS_SIDECAR_BIN_ENV, "/tmp/agentos-sidecar");
-        let sidecar = shared("env-test", SidecarState::Ready);
-
-        assert_eq!(
-            sidecar.resolved_sidecar_binary_path(),
-            "/tmp/agentos-sidecar"
-        );
-
-        restore_env(AGENTOS_SIDECAR_BIN_ENV, previous);
-    }
-
-    #[test]
-    fn sidecar_binary_path_defaults_to_agent_os_wrapper() {
-        let _guard = ENV_LOCK.lock().expect("env lock");
-        let previous = std::env::var(AGENTOS_SIDECAR_BIN_ENV).ok();
-        std::env::remove_var(AGENTOS_SIDECAR_BIN_ENV);
-        let sidecar = shared("default-test", SidecarState::Ready);
-
-        assert_eq!(sidecar.resolved_sidecar_binary_path(), "agentos-sidecar");
-
-        restore_env(AGENTOS_SIDECAR_BIN_ENV, previous);
-    }
-
-    fn restore_env(key: &str, value: Option<String>) {
-        match value {
-            Some(value) => std::env::set_var(key, value),
-            None => std::env::remove_var(key),
-        }
     }
 
     #[test]

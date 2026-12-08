@@ -7,6 +7,8 @@ matching directory before `npm publish`. They are not pnpm workspace members and
 are not built by Turborepo.
 
 The meta package `@rivet-dev/agentos-sidecar` (one directory up) resolves the
-correct platform package at runtime via npm `os`/`cpu`/`libc` selection.
+correct platform package at runtime via npm `os`/`cpu`/`libc` selection. It is
+an optional offline bundle: `@rivet-dev/agentos` downloads and verifies the
+same binary on first use unless one of these packages is installed.
 
 Supported platforms: `linux-x64-gnu`, `linux-arm64-gnu`, `darwin-arm64`, `darwin-x64`.

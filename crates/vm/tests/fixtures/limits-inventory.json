@@ -3427,6 +3427,18 @@
 		"rationale": "Caps client-side stdin work retained until the execution request is acknowledged."
 	},
 	{
+		"name": "DEFAULT_DOWNLOAD_TIMEOUT",
+		"path": "crates/client/src/sidecar_binary.rs",
+		"class": "policy-deferred",
+		"rationale": "Default whole-download deadline for the first-use sidecar binary download; operators raise it with AGENTOS_SIDECAR_DOWNLOAD_TIMEOUT_MS."
+	},
+	{
+		"name": "MAX_SIDECAR_BYTES",
+		"path": "crates/client/src/sidecar_binary.rs",
+		"class": "invariant",
+		"rationale": "Hard ceiling on a published sidecar asset size before trusting the embedded checksum; the effective limit is the exact published size."
+	},
+	{
 		"name": "PROCESS_STDIN_QUEUE_LIMIT",
 		"path": "packages/core/src/sidecar/rpc-client.ts",
 		"class": "policy-deferred",
@@ -3456,6 +3468,18 @@
 		"class": "policy",
 		"rationale": "Default byte ceiling for host-owned output capture, independently configurable from VM output policy.",
 		"wired": "maxCapturedOutputBytes"
+	},
+	{
+		"name": "DEFAULT_SIDECAR_DOWNLOAD_TIMEOUT_MS",
+		"path": "packages/core/src/sidecar/binary.ts",
+		"class": "policy-deferred",
+		"rationale": "Default whole-download deadline for the first-use sidecar binary download; operators raise it with AGENTOS_SIDECAR_DOWNLOAD_TIMEOUT_MS."
+	},
+	{
+		"name": "MAX_SIDECAR_BYTES",
+		"path": "packages/core/src/sidecar/binary.ts",
+		"class": "invariant",
+		"rationale": "Hard ceiling on a published sidecar asset size before trusting the embedded checksum; the effective limit is the exact published size."
 	},
 	{
 		"name": "MAX_BRIDGE_CBOR_NESTING",

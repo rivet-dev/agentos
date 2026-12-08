@@ -77,6 +77,9 @@ RUN --mount=type=bind,from=agentos-v8-inputs,target=/opt/engine-inputs \
 
 COPY . .
 
+# Release binaries ship without their ~33 MB symbol table (194 MB -> 161 MB for
+# 0.5.0-rc.6). Dynamic symbols stay, so runtime behavior is unchanged; panic
+# backtraces lose function names.
 RUN --mount=type=cache,id=${CACHE_SCOPE}-${CACHE_PLATFORM}-${BUILD_PROFILE}-cargo-registry-agentos-${CACHE_PLATFORM},target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=${CACHE_SCOPE}-${CACHE_PLATFORM}-${BUILD_PROFILE}-cargo-git-agentos-${CACHE_PLATFORM},target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=${CACHE_SCOPE}-${CACHE_PLATFORM}-${BUILD_PROFILE}-cargo-target-agentos-${CACHE_PLATFORM},target=/build/target,sharing=locked \
@@ -114,6 +117,7 @@ RUN --mount=type=cache,id=${CACHE_SCOPE}-${CACHE_PLATFORM}-${BUILD_PROFILE}-carg
     cargo --config /opt/agentos-v8.toml build $FLAG -p agentos-sidecar --target "$TARGET"; \
     mkdir -p /artifacts; \
     cp "target/$TARGET/$PROF/agentos-sidecar" /artifacts/agentos-sidecar; \
+    if [ "$BUILD_PROFILE" = "release" ]; then strip --strip-all /artifacts/agentos-sidecar; fi; \
     (sccache --show-stats 2>/dev/null || true)
 
 CMD ["ls", "-la", "/artifacts"]

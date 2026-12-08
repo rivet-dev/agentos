@@ -32,8 +32,17 @@ import { createGhRelease, tagAndPush } from "../lib/git.js";
 import { scoped } from "../lib/logger.js";
 import { publishPackages } from "../lib/npm.js";
 import { preparePackedNpm } from "../lib/packed-npm.ts";
-import { assertDiscoverySanity, discoverPackages } from "../lib/packages.js";
+import {
+	assertDiscoverySanity,
+	discoverPackages,
+	sidecarPlatforms,
+} from "../lib/packages.js";
 import { copyPrefix, uploadDir } from "../lib/r2.js";
+import {
+	computeSidecarChecksums,
+	stageSidecarAssets,
+	writeSidecarChecksums,
+} from "../lib/sidecar-assets.js";
 import { stageSoftwareArtifacts } from "../lib/software-artifacts.js";
 import {
 	assertPublishableV8Source,
@@ -312,6 +321,34 @@ program
 		log.info(
 			`staged ${result.manifest.artifacts.length} software artifacts in ${result.outputDir}`,
 		);
+	});
+
+// ---------------------------------------------------------------------------
+// native sidecar checksums and release assets
+// ---------------------------------------------------------------------------
+program
+	.command("sidecar-checksums")
+	.description("Write sidecar-checksums.json into every package that downloads the sidecar")
+	.requiredOption("--artifacts <dir>", "Directory holding the sidecar-<platform> workflow artifacts")
+	.requiredOption("--version <version>", "Version the checksums belong to")
+	.action(async (opts) => {
+		const version = validatePublishVersion(opts.version);
+		const checksums = await computeSidecarChecksums(opts.artifacts, sidecarPlatforms(), version);
+		for (const path of await writeSidecarChecksums(findRepoRoot(), checksums)) {
+			log.info(`wrote ${path}`);
+		}
+	});
+
+program
+	.command("stage-sidecar-assets")
+	.description("Stage agentos-sidecar-<target> release assets and SHA256SUMS")
+	.requiredOption("--artifacts <dir>", "Directory holding the sidecar-<platform> workflow artifacts")
+	.requiredOption("--output <dir>", "Release asset directory")
+	.requiredOption("--version <version>", "Release version")
+	.action(async (opts) => {
+		const version = validatePublishVersion(opts.version);
+		const { assets } = await stageSidecarAssets(opts.artifacts, opts.output, sidecarPlatforms(), version);
+		log.info(`staged ${Object.keys(assets).length} sidecar release assets in ${opts.output}`);
 	});
 
 program
