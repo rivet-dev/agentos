@@ -2635,10 +2635,16 @@
 	},
 	{
 		"name": "DEFAULT_MAX_WASM_MEMORY_BYTES",
-		"path": "crates/executor-wasm-wasmtime/src/limits.rs",
+		"path": "crates/executor-wasm-host/src/memory_limit.rs",
 		"class": "policy",
-		"rationale": "Fallback for the typed per-execution Wasmtime linear-memory limit.",
+		"rationale": "Fallback for the typed per-execution linear-memory limit that both WASM engines cap and reserve.",
 		"wired": "WasmExecutionLimits.max_memory_bytes"
+	},
+	{
+		"name": "MAX_WASM32_MEMORY_PAGES",
+		"path": "crates/executor-wasm-v8/src/native/module.rs",
+		"class": "invariant",
+		"rationale": "WebAssembly's 4 GiB wasm32 address-space maximum, which V8 enforces when compiling; not a tunable budget."
 	},
 	{
 		"name": "DEFAULT_TABLE_ACCOUNTING_BYTES",

@@ -2,9 +2,11 @@
 //!
 //! Every image (the first and each exec replacement) passes the locked
 //! proposal profile, has its linear-memory maximum capped at the configured
-//! limit, and is then compiled once per distinct byte image. V8 shares one
-//! compiled module across isolates, so a command's code is compiled once per
-//! process rather than once per run.
+//! limit, and is then compiled once per distinct byte image and limit. V8
+//! shares one compiled module across isolates, so a command's code is
+//! compiled once per process rather than once per run. The capped maximum is
+//! what a guest running the image reserves against the WebAssembly memory
+//! ledger.
 
 use crate::{
     extract_wasm_module_limits, record_validated_profile_digest, validated_profile_digests,
@@ -13,8 +15,8 @@ use crate::{
 use agentos_executor_contract::backend::HostServiceError;
 use agentos_executor_wasm_abi::{profile, StartWasmExecutionRequest, WasmPermissionTier};
 use agentos_executor_wasm_host::host::ExecImportTiers;
-use agentos_executor_wasm_host::imports;
 use agentos_executor_wasm_host::module_info::inspect_module;
+use agentos_executor_wasm_host::{imports, max_memory_bytes};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -23,6 +25,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// module. Commands are few and large; eviction only costs a re-admission,
 /// never a failure.
 const ADMITTED_IMAGE_CACHE_CAPACITY: usize = 64;
+
+/// A wasm32 memory holds at most 4 GiB; V8 rejects a larger declared maximum.
+const MAX_WASM32_MEMORY_PAGES: u64 = 65_536;
 
 /// Image bytes the cache may retain across all entries. Each entry keeps V8's
 /// copy of the module and its compiled code alive for the whole process, and
@@ -39,6 +44,9 @@ pub struct NativeImage {
     pub(super) tiers: ExecImportTiers,
     pub(super) has_signal_trampoline: bool,
     pub(super) has_initial_sigmask_setter: bool,
+    /// The most linear memory the image can grow to after capping, which its
+    /// guest reserves before instantiating it. Zero if it defines no memory.
+    pub(super) max_memory_bytes: usize,
 }
 
 impl std::fmt::Debug for NativeImage {
@@ -46,6 +54,7 @@ impl std::fmt::Debug for NativeImage {
         formatter
             .debug_struct("NativeImage")
             .field("imports", &self.imports.len())
+            .field("max_memory_bytes", &self.max_memory_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -80,7 +89,8 @@ pub(super) fn admit_image(
     launch_tier: Option<WasmPermissionTier>,
 ) -> Result<Admitted, HostServiceError> {
     let digest = digest.unwrap_or_else(|| image_digest(bytes));
-    let key = (digest, request.limits.max_memory_bytes);
+    let limit_pages = memory_limit_pages(request)?;
+    let key = (digest, limit_pages);
     if let Some(entry) = admitted_images()
         .lock()
         .map_err(cache_poisoned)?
@@ -101,8 +111,8 @@ pub(super) fn admit_image(
     }
 
     validate_profile_digest(bytes, digest)?;
-    let capped = cap_memory_maximum(bytes, request)?;
-    let bytes = capped.as_deref().unwrap_or(bytes);
+    let (capped, max_memory_bytes) = cap_memory_maximum(bytes, limit_pages)?;
+    let bytes = capped.as_slice();
     let info = inspect_module(bytes)?;
     let launch =
         ALL_TIERS.map(|tier| imports::validate_imports(info.imports.iter().cloned(), tier, false));
@@ -131,6 +141,7 @@ pub(super) fn admit_image(
             tiers,
             has_signal_trampoline: info.has_signal_trampoline,
             has_initial_sigmask_setter: info.has_initial_sigmask_setter,
+            max_memory_bytes,
         }),
         has_valid_start: info.has_valid_start,
         launch,
@@ -206,8 +217,8 @@ fn validate_profile_digest(bytes: &[u8], digest: [u8; 32]) -> Result<(), HostSer
     Ok(())
 }
 
-/// An image digest and the memory limit it was admitted under.
-type AdmittedKey = ([u8; 32], Option<u64>);
+/// An image digest and the memory limit, in pages, it was admitted under.
+type AdmittedKey = ([u8; 32], u64);
 
 /// Admitted images in insertion order, with their byte sizes and total.
 #[derive(Default)]
@@ -233,15 +244,20 @@ fn memory_limit_error(message: String) -> HostServiceError {
         .with_details(serde_json::json!({ "limitName": "limits.resources.maxWasmMemoryBytes" }))
 }
 
-/// V8 has no per-store memory limiter, so the configured limit becomes each
-/// memory's declared maximum. Returns `None` when no limit is configured.
+/// The request's per-memory limit (or the shared default) in whole pages,
+/// no more than a wasm32 memory can hold.
+fn memory_limit_pages(request: &StartWasmExecutionRequest) -> Result<u64, HostServiceError> {
+    let limit_bytes = max_memory_bytes(&request.limits)? as u64;
+    Ok((limit_bytes / WASM_PAGE_BYTES).min(MAX_WASM32_MEMORY_PAGES))
+}
+
+/// V8 has no per-store memory limiter, so the limit becomes each memory's
+/// declared maximum. Returns the rewritten image and the most linear memory
+/// it can then grow to.
 fn cap_memory_maximum(
     bytes: &[u8],
-    request: &StartWasmExecutionRequest,
-) -> Result<Option<Vec<u8>>, HostServiceError> {
-    let Some(limit_bytes) = request.limits.max_memory_bytes else {
-        return Ok(None);
-    };
+    limit_pages: u64,
+) -> Result<(Vec<u8>, usize), HostServiceError> {
     let limits = extract_wasm_module_limits(bytes).map_err(|error| {
         HostServiceError::new("ERR_AGENTOS_WASM_INVALID_MODULE", error.to_string())
     })?;
@@ -250,8 +266,18 @@ fn cap_memory_maximum(
             "configured WebAssembly memory limit does not support imported memories",
         )));
     }
-    let limit_pages = limit_bytes / WASM_PAGE_BYTES;
-    rewrite_memory_section(bytes, limit_pages).map(Some)
+    let rewritten = rewrite_memory_section(bytes, limit_pages)?;
+    let limit_bytes = limit_pages * WASM_PAGE_BYTES;
+    // The locked profile allows at most one memory, and the parser reports
+    // the first. A memory with no declared maximum grows to the limit.
+    let max_memory_bytes = match limits.initial_memory_bytes {
+        Some(_) => limits
+            .maximum_memory_bytes
+            .map_or(limit_bytes, |maximum| maximum.min(limit_bytes)),
+        None => 0,
+    };
+    // At most the request's limit, which fits in usize.
+    Ok((rewritten, max_memory_bytes as usize))
 }
 
 fn rewrite_memory_section(bytes: &[u8], limit_pages: u64) -> Result<Vec<u8>, HostServiceError> {
@@ -394,5 +420,51 @@ mod tests {
         let bytes = wat::parse_str("(module (memory 8))").unwrap();
         let error = rewrite_memory_section(&bytes, 4).unwrap_err();
         assert_eq!(error.code, "ERR_AGENTOS_WASM_MEMORY_LIMIT");
+    }
+
+    fn request(max_memory_bytes: Option<u64>) -> StartWasmExecutionRequest {
+        StartWasmExecutionRequest {
+            vm_id: String::new(),
+            context_id: String::new(),
+            managed_kernel_host: true,
+            argv: Vec::new(),
+            env: Default::default(),
+            cwd: Default::default(),
+            permission_tier: WasmPermissionTier::Full,
+            limits: agentos_executor_wasm_abi::WasmExecutionLimits {
+                max_memory_bytes,
+                ..Default::default()
+            },
+            guest_runtime: Default::default(),
+        }
+    }
+
+    #[test]
+    fn limit_defaults_when_unset_and_stays_within_wasm32() {
+        // The shared 128 MiB default, the same cap Wasmtime applies.
+        assert_eq!(memory_limit_pages(&request(None)).unwrap(), 2_048);
+        assert_eq!(memory_limit_pages(&request(Some(100_000))).unwrap(), 1);
+        assert_eq!(
+            memory_limit_pages(&request(Some(8 * 1024 * 1024 * 1024))).unwrap(),
+            MAX_WASM32_MEMORY_PAGES
+        );
+    }
+
+    #[test]
+    fn capped_maximum_is_the_most_the_image_can_grow_to() {
+        let page = WASM_PAGE_BYTES as usize;
+        let unbounded = wat::parse_str("(module (memory 1))").unwrap();
+        assert_eq!(cap_memory_maximum(&unbounded, 4).unwrap().1, 4 * page);
+        let smaller = wat::parse_str("(module (memory 1 2))").unwrap();
+        assert_eq!(cap_memory_maximum(&smaller, 4).unwrap().1, 2 * page);
+        let larger = wat::parse_str("(module (memory 1 9))").unwrap();
+        assert_eq!(cap_memory_maximum(&larger, 4).unwrap().1, 4 * page);
+        let none = wat::parse_str("(module (func))").unwrap();
+        assert_eq!(cap_memory_maximum(&none, 4).unwrap().1, 0);
+        let imported = wat::parse_str(r#"(module (import "env" "memory" (memory 1)))"#).unwrap();
+        assert_eq!(
+            cap_memory_maximum(&imported, 4).unwrap_err().code,
+            "ERR_AGENTOS_WASM_MEMORY_LIMIT"
+        );
     }
 }

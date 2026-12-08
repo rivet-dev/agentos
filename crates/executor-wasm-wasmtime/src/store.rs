@@ -100,25 +100,25 @@ impl WasmtimeStoreState {
         let guest_memory_reservation = if group_memory_pre_reserved {
             None
         } else {
-            Some(
-                runtime
-                    .resources()
-                    .reserve(ResourceClass::WasmMemoryBytes, aggregate_memory_bytes)
-                    .map_err(|error| {
-                        HostServiceError::new(
-                            "ERR_AGENTOS_WASM_AGGREGATE_MEMORY_LIMIT",
-                            error.to_string(),
-                        )
-                        .with_details(serde_json::json!({
-                            "limitName": "limits.resources.maxWasmMemoryBytes",
-                            "observed": aggregate_memory_bytes,
-                            "linearMemoryBytes": linear_memory_bytes,
-                            "exceptionGcHeapBytes": linear_memory_bytes,
-                            "tableAccountingBytes": limits::DEFAULT_TABLE_ACCOUNTING_BYTES,
-                            "resource": "wasmtimeGuestMemory",
-                        }))
-                    })?,
-            )
+            Some(agentos_executor_wasm_host::reserve_guest_memory(
+                runtime.resources(),
+                aggregate_memory_bytes,
+                serde_json::Map::from_iter([
+                    (
+                        String::from("linearMemoryBytes"),
+                        linear_memory_bytes.into(),
+                    ),
+                    (
+                        String::from("exceptionGcHeapBytes"),
+                        linear_memory_bytes.into(),
+                    ),
+                    (
+                        String::from("tableAccountingBytes"),
+                        limits::DEFAULT_TABLE_ACCOUNTING_BYTES.into(),
+                    ),
+                    (String::from("resource"), "wasmtimeGuestMemory".into()),
+                ]),
+            )?)
         };
         let threaded = matches!(
             profile.feature_profile,
