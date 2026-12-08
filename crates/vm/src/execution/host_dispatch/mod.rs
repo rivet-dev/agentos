@@ -2797,6 +2797,8 @@ pub(super) fn service_deferred_guest_wait(
             kind,
             reply,
             deadline,
+            readiness_generation: wait_handle.snapshot(),
+            wake_deadline: deadline,
             wake_task: None,
         });
     }
@@ -2814,7 +2816,11 @@ pub(super) fn service_deferred_guest_wait(
     let should_probe = process.deferred_guest_wait.as_ref().is_some_and(|wait| {
         newly_admitted
             || process.deferred_guest_wait_interrupted
-            || wait.deadline.is_some_and(|deadline| now >= deadline)
+            // The wake task notifies before it returns. A turn that runs in
+            // between sees an unfinished JoinHandle, and no later edge will
+            // come, so durable wait state and deadlines must permit the probe.
+            || wait.readiness_generation != wait_handle.snapshot()
+            || wait.wake_deadline.is_some_and(|deadline| now >= deadline)
             || wait
                 .wake_task
                 .as_ref()
@@ -2884,12 +2890,14 @@ pub(super) fn service_deferred_guest_wait(
     } else {
         agentos_driver_tokio::TaskClass::Vm
     };
+    wait.readiness_generation = observed;
+    wait.wake_deadline = wake_deadline;
     // Guest sleeps, waitpid timeouts, and ITIMER_REAL must track native
     // Linux. Tokio's timer rounds to whole milliseconds and turned a 1 ms
     // nanosleep into about 2 ms, so these deadlines use the precise timer.
-    let wake_deadline = wake_deadline.map(|deadline| runtime.sleep_until_precise(deadline));
+    let wake_sleep = wake_deadline.map(|deadline| runtime.sleep_until_precise(deadline));
     let wake_task = runtime.spawn(task_class, async move {
-        match wake_deadline {
+        match wake_sleep {
             Some(deadline) => {
                 tokio::select! {
                     _ = wait_handle.wait_for_change_async(observed) => {}
@@ -3556,6 +3564,128 @@ mod tests {
             replies[0].1.as_ref().expect_err("typed error").code,
             "ERR_INVALID_URL"
         );
+    }
+
+    /// The wake task notifies the owner before it returns. A process-event
+    /// turn that runs in between sees an unfinished JoinHandle; the waited
+    /// child's exit must still complete the parked waitpid, or the guest stays
+    /// blocked forever because no later edge arrives.
+    #[test]
+    fn parked_waitpid_completes_when_its_wake_task_has_not_returned() {
+        use agentos_vm_kernel::command_registry::CommandDriver;
+        use agentos_vm_kernel::kernel::{KernelVmConfig, SpawnOptions};
+        use agentos_vm_kernel::mount_table::MountTable;
+        use agentos_vm_kernel::permissions::Permissions;
+        use agentos_vm_kernel::vfs::MemoryFileSystem;
+
+        let mut config = KernelVmConfig::new("vm-deferred-waitpid-wake-race");
+        config.permissions = Permissions::allow_all();
+        let mut kernel = SidecarKernel::new(MountTable::new(MemoryFileSystem::new()), config);
+        kernel
+            .register_driver(CommandDriver::new(EXECUTION_DRIVER_NAME, [WASM_COMMAND]))
+            .expect("register WASM driver");
+        let spawn = |kernel: &mut SidecarKernel, parent_pid: Option<u32>| {
+            kernel
+                .spawn_process(
+                    WASM_COMMAND,
+                    Vec::new(),
+                    SpawnOptions {
+                        requester_driver: Some(String::from(EXECUTION_DRIVER_NAME)),
+                        parent_pid,
+                        ..SpawnOptions::default()
+                    },
+                )
+                .expect("spawn process")
+        };
+        let parent_handle = spawn(&mut kernel, None);
+        let parent_pid = parent_handle.pid();
+        let identity = parent_handle.runtime_identity();
+        let runtime = agentos_driver_tokio::TokioDriver::process(
+            &agentos_driver_tokio::DriverConfig::default(),
+        )
+        .expect("create test runtime")
+        .handle();
+        let mut parent = ActiveProcess::new(
+            parent_pid,
+            parent_handle,
+            runtime.clone(),
+            crate::limits::VmLimits::default(),
+            agentos_sidecar_protocol::config::DEFAULT_MAX_PROCESS_EVENTS,
+            GuestRuntimeKind::WebAssembly,
+            ActiveExecution::HostFunction(HostFunctionExecution::default()),
+        );
+        let child = spawn(&mut kernel, Some(parent_pid));
+        let child_pid = child.pid();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let target = Arc::new(RecordingReplyTarget::default());
+        let reply = crate::executor::backend::DirectHostReplyHandle::new(
+            crate::executor::backend::HostCallIdentity {
+                generation: identity.generation,
+                pid: parent_pid,
+                call_id: 1,
+            },
+            Arc::clone(&target) as Arc<dyn crate::executor::backend::DirectHostReplyTarget>,
+            1024,
+        )
+        .expect("reply");
+        service_deferred_guest_wait(
+            identity.generation,
+            &runtime,
+            kernel.process_wait_handle(),
+            Arc::clone(&notify),
+            &mut kernel,
+            &mut parent,
+            Some((
+                DeferredGuestWaitKind::Process {
+                    target: WaitTarget::Pid(child_pid),
+                    options: 0,
+                },
+                None,
+                reply,
+            )),
+        )
+        .expect("park waitpid");
+        assert!(parent.deferred_guest_wait.is_some());
+        assert!(target.replies.lock().expect("reply lock").is_empty());
+
+        child.finish(0);
+        // Model the owner consuming the wake before the task returns.
+        if let Some(task) = parent
+            .deferred_guest_wait
+            .as_mut()
+            .and_then(|wait| wait.wake_task.take())
+        {
+            task.abort();
+        }
+        let unfinished_wake = runtime
+            .spawn(agentos_driver_tokio::TaskClass::Vm, async {
+                std::future::pending::<()>().await;
+            })
+            .expect("hold wake task before completion");
+        parent
+            .deferred_guest_wait
+            .as_mut()
+            .expect("parked waitpid")
+            .wake_task = Some(unfinished_wake);
+        service_deferred_guest_wait(
+            identity.generation,
+            &runtime,
+            kernel.process_wait_handle(),
+            notify,
+            &mut kernel,
+            &mut parent,
+            None,
+        )
+        .expect("recheck parked waitpid");
+
+        assert!(parent.deferred_guest_wait.is_none());
+        let replies = target.replies.lock().expect("reply lock");
+        assert_eq!(replies.len(), 1);
+        let HostCallReply::Json(value) = replies[0].1.as_ref().expect("waitpid succeeds") else {
+            panic!("waitpid reply must be JSON")
+        };
+        assert_eq!(value["pid"], child_pid);
+        assert_eq!(value["exitCode"], 0);
     }
 
     #[test]
