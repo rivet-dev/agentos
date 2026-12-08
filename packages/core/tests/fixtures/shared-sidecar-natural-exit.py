@@ -26,17 +26,18 @@ def identity(pid):
         result = {"pid": pid, "state": fields[0], "ppid": int(fields[1]), "startTicks": int(fields[19])}
         try:
             result["exe"] = os.readlink(f"/proc/{pid}/exe")
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
+            # The process is exiting; Linux reports ENOENT or ESRCH.
             result["exe"] = None
         return result
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return None
 
 
 def children(pid):
     try:
         return [int(value) for value in Path(f"/proc/{pid}/task/{pid}/children").read_text().split()]
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return []
 
 
@@ -74,8 +75,15 @@ def main():
                     if row and row["exe"] and Path(row["exe"]).resolve() == binary:
                         key = (pid, row["startTicks"])
                         if key not in owned:
-                            row["exeSha256"] = digest(Path(f"/proc/{pid}/exe"))
-                            assert row["exeSha256"] == binary_hash
+                            try:
+                                row["exeSha256"] = digest(Path(f"/proc/{pid}/exe"))
+                            except (FileNotFoundError, ProcessLookupError):
+                                # It exited after its exe path matched the
+                                # binary; it is still an owned sidecar whose
+                                # exit the host must report.
+                                row["exeSha256"] = None
+                            else:
+                                assert row["exeSha256"] == binary_hash
                             owned[key] = row
 
             def pump():
