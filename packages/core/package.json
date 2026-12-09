@@ -153,7 +153,7 @@
 		"build:protocols": "pnpm run build:sidecar-protocol",
 		"copy-commands": "node scripts/copy-wasm-commands.mjs",
 		"prepack": "node scripts/check-packed-default-software.mjs",
-		"test:source": "node --test --test-timeout=30000 tests/sidecar-disposal-source.test.mjs tests/vm-disposal-source.test.mjs tests/vm-loss-source.test.mjs tests/stdio-disposal-source.test.mjs tests/pending-creation-source.test.mjs tests/shared-recovery-source.test.mjs tests/test-runtime-lifecycle-source.test.mjs tests/test-runtime-owned-process-source.test.mjs"
+		"test:source": "node --test --test-timeout=30000 tests/sidecar-disposal-source.test.mjs tests/vm-disposal-source.test.mjs tests/vm-loss-source.test.mjs tests/stdio-disposal-source.test.mjs tests/pending-creation-source.test.mjs tests/shared-recovery-source.test.mjs tests/test-runtime-lifecycle-source.test.mjs tests/test-runtime-owned-process-source.test.mjs tests/host-function-timeout-source.test.mjs"
 	},
 	"dependencies": {
 		"@xterm/headless": "^6.0.0",
