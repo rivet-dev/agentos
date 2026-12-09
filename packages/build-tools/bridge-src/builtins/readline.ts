@@ -82,7 +82,17 @@ function createReadlineInterface(
 			return;
 		}
 		emit("line", line);
-		if (!promiseMode) enqueueLine(line);
+		// Keep the line for a later read only if something can still take it: an async iterator, a
+		// question() that waits, or a later question() when no "line" listener consumed it. A line
+		// that a "line" listener handled is not kept, so an interface read only through "line"
+		// does not grow.
+		if (
+			!promiseMode &&
+			(iteratorActive ||
+				pendingQuestionResolves.length > 0 ||
+				api.listenerCount("line") === 0)
+		)
+			enqueueLine(line);
 	};
 	const flushBufferedLines = () => {
 		let newline = lineBuffer.search(/[\n\u2028\u2029]/);
