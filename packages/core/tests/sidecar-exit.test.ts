@@ -1,7 +1,12 @@
 import type { ChildProcess } from "node:child_process";
+import { createWriteStream, existsSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
+import { get as httpsGet } from "node:https";
 import { join, resolve } from "node:path";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
+import { z } from "zod";
 import { AgentOs, SidecarFrameTooLarge, SidecarProcess } from "../src/index.js";
 import { serializeRootFilesystemForSidecar } from "../src/sidecar/rpc-client.js";
 import { SidecarProcessExited } from "../src/sidecar-errors.js";
@@ -11,6 +16,43 @@ const REPO_ROOT = fileURLToPath(new URL("../../..", import.meta.url));
 const SIDECAR_BINARY = process.env.AGENTOS_SIDECAR_BIN
 	? resolve(process.env.AGENTOS_SIDECAR_BIN)
 	: join(REPO_ROOT, "target/debug/agentos-sidecar");
+const RELEASE_COREUTILS_URL =
+	"https://releases.rivet.dev/agent-os/latest/software/packages/coreutils/5452e415e456cb0bcb6ef1e89c4521713b6ebfe3472ef0a0488d6c8e741a98de.aospkg";
+
+async function releaseCoreutilsPackage(): Promise<{ packagePath: string }> {
+	const dir = join(REPO_ROOT, "target/test-fixtures/software");
+	const packagePath = join(dir, "coreutils.aospkg");
+	if (!existsSync(packagePath)) {
+		await mkdir(dir, { recursive: true });
+		await new Promise<void>((resolve, reject) => {
+			httpsGet(RELEASE_COREUTILS_URL, (response) => {
+				if (
+					(response.statusCode === 301 || response.statusCode === 302) &&
+					response.headers.location
+				) {
+					httpsGet(response.headers.location, (redirected) => {
+						pipeline(redirected, createWriteStream(packagePath))
+							.then(resolve, reject)
+							.catch(reject);
+					}).on("error", reject);
+					return;
+				}
+				if (response.statusCode !== 200) {
+					reject(
+						new Error(
+							`failed to download coreutils package: HTTP ${response.statusCode}`,
+						),
+					);
+					return;
+				}
+				pipeline(response, createWriteStream(packagePath))
+					.then(resolve, reject)
+					.catch(reject);
+			}).on("error", reject);
+		});
+	}
+	return { packagePath };
+}
 
 // Kills the VM's real sidecar process. This reaches into internals only to find
 // the process; the behavior under test is the public evaluate() result.
@@ -48,6 +90,26 @@ function matchesTerminalFailure(
 				matchesTerminalFailure(entry, expected),
 			))
 	);
+}
+
+async function runGuest(
+	vm: AgentOs,
+	command: string,
+	args: string[],
+): Promise<{ exitCode?: number; stdout: string; stderr: string }> {
+	let stdout = "";
+	let stderr = "";
+	const decoder = new TextDecoder();
+	const { pid } = await vm.process.spawn(command, args, {
+		onStdout: (chunk) => {
+			stdout += decoder.decode(chunk);
+		},
+		onStderr: (chunk) => {
+			stderr += decoder.decode(chunk);
+		},
+	});
+	const { exitCode } = await vm.process.wait(pid);
+	return { exitCode, stdout, stderr };
 }
 
 async function disposeOwners(
@@ -280,6 +342,82 @@ test("an oversized request rejects without stopping the sidecar its VMs share", 
 		},
 	);
 }, 60_000);
+
+test("an oversized host function reply rejects without stopping the sidecar its VMs share", async () => {
+	const uncaught: unknown[] = [];
+	const recordUncaught = (error: unknown) => uncaught.push(error);
+	const sidecar = await AgentOs.createSidecar();
+	process.on("uncaughtException", recordUncaught);
+	const placement = { kind: "explicit", handle: sidecar } as const;
+	const sharedPermissions = {
+		fs: "allow",
+		childProcess: "allow",
+		process: "allow",
+		env: "allow",
+		hostFunction: "allow",
+		network: "deny",
+	} as const;
+	const demoHostFunctions = {
+		demo: {
+			load: {
+				inputSchema: z.object({}),
+				execute: () => "x".repeat(17_000_000),
+			},
+			ping: {
+				inputSchema: z.object({}),
+				execute: () => "pong",
+			},
+		},
+	};
+	let oversizedVm: AgentOs | undefined;
+	let bystander: AgentOs | undefined;
+	await bodyWithCleanup(
+		async () => {
+			const software = {
+				defaultSoftware: false,
+				software: [await releaseCoreutilsPackage()],
+			} as const;
+			oversizedVm = await AgentOs.create({
+				...software,
+				sidecar: placement,
+				hostFunctions: demoHostFunctions,
+				permissions: sharedPermissions,
+			});
+			bystander = await AgentOs.create({
+				...software,
+				sidecar: placement,
+				permissions: sharedPermissions,
+			});
+
+			const load = await runGuest(oversizedVm, "agentos-demo", ["load"]);
+			expect(load.exitCode, load.stderr).toBe(1);
+			expect(load.stderr).toMatch(
+				/host function result exceeds the maximum sidecar frame size/,
+			);
+
+			const echo = await runGuest(bystander, "sh", ["-c", "echo hello"]);
+			expect(echo.exitCode, echo.stderr).toBe(0);
+			expect(echo.stdout.trim()).toBe("hello");
+
+			const ping = await runGuest(oversizedVm, "agentos-demo", ["ping"]);
+			expect(ping.exitCode, ping.stderr).toBe(0);
+			expect(JSON.parse(ping.stdout)).toEqual({
+				ok: true,
+				result: "pong",
+			});
+
+			expect(uncaught).toEqual([]);
+		},
+		async () => {
+			process.off("uncaughtException", recordUncaught);
+			await disposeOwners([
+				...(oversizedVm ? [{ dispose: () => oversizedVm?.dispose() }] : []),
+				...(bystander ? [{ dispose: () => bystander?.dispose() }] : []),
+				{ dispose: () => sidecar.dispose() },
+			]);
+		},
+	);
+}, 120_000);
 
 // Fast injected control: no native process or resource saturation.
 test("unexpected cleanup fails after every retained owner is attempted", async () => {
