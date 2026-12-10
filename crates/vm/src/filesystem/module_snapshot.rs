@@ -15,6 +15,7 @@ struct SnapshotSources {
     source: BTreeMap<String, String>,
     format: BTreeMap<String, ResolvedModuleFormat>,
     resolutions: BTreeMap<String, BTreeMap<String, String>>,
+    identity: BTreeMap<String, Option<String>>,
 }
 
 struct RecordedSources(Arc<SnapshotSources>);
@@ -34,6 +35,10 @@ impl GuestModuleReader for RecordedSources {
 
     fn boxed_clone(&self) -> Option<Box<dyn GuestModuleReader>> {
         Some(Box::new(Self(Arc::clone(&self.0))))
+    }
+
+    fn source_identity(&mut self, path: &str) -> Option<String> {
+        self.0.identity.get(path).cloned().flatten()
     }
 }
 
@@ -67,7 +72,7 @@ impl SnapshotVfs<'_> {
         Ok(path)
     }
 
-    fn readonly(&self, path: &str) -> bool {
+    fn mount_for(&self, path: &str) -> Option<&MountEntry> {
         self.mounts
             .iter()
             .filter(|mount| {
@@ -77,7 +82,45 @@ impl SnapshotVfs<'_> {
                 )
             })
             .max_by_key(|mount| mount.path.len())
-            .is_some_and(|mount| mount.read_only)
+    }
+
+    fn readonly(&self, path: &str) -> bool {
+        self.mount_for(path).is_some_and(|mount| mount.read_only)
+    }
+
+    /// The host file identity behind `path` (mount, path, device, inode, size,
+    /// mtime, ctime), or `None` unless `path` lies in a read-only host
+    /// directory mount. A host file's content cannot change without changing
+    /// this.
+    ///
+    /// The mount check uses `path` as given, not its realpath: a realpath per
+    /// identity would add a second path walk to every stat this saves. The stat
+    /// follows symlinks, so a retargeted link changes the identity, and the
+    /// full read that first verified a source already required its canonical
+    /// target to be on a read-only mount. A symlink into a read-only mount
+    /// whose content can change without a stat change would not be caught.
+    fn host_identity(&mut self, path: &str) -> Option<String> {
+        self.take_operation().ok()?;
+        let path = self.qualify(path).ok()?;
+        let mount = self.mount_for(&path)?;
+        if !mount.read_only || mount.plugin_id != "host_dir" {
+            return None;
+        }
+        let mount_path = mount.path.clone();
+        let stat = self
+            .kernel
+            .stat_for_process(EXECUTION_DRIVER_NAME, self.pid, &path)
+            .ok()?;
+        Some(format!(
+            "{mount_path}\0{path}\0{}\0{}\0{}\0{}.{}\0{}.{}",
+            stat.dev,
+            stat.ino,
+            stat.size,
+            stat.mtime_ms,
+            stat.mtime_nsec,
+            stat.ctime_ms,
+            stat.ctime_nsec
+        ))
     }
 
     fn take_operation(&mut self) -> Result<(), HostServiceError> {
@@ -238,11 +281,27 @@ impl GuestModuleReader for SnapshotCapture<'_> {
         self.recorded.format.insert(path.to_owned(), format);
         Some(format)
     }
+
+    // Lets `validate_module_graph` stat the graph's files instead of reading
+    // and hashing every source on each launch. The recorded identities let the
+    // executor's second validation of this replay take the same path.
+    fn source_identity(&mut self, path: &str) -> Option<String> {
+        if let Some(identity) = self.recorded.identity.get(path) {
+            return identity.clone();
+        }
+        let identity = self.vfs.host_identity(path);
+        self.recorded
+            .identity
+            .insert(path.to_owned(), identity.clone());
+        identity
+    }
 }
 
 /// Capture a configured entry's authorized, static sources for an optional
 /// V8 snapshot. After this call the executor owns a replay of those sources,
 /// with no kernel or mount access and no reader installed on the guest.
+/// A replay that misses a path fails the executor's validation, and the
+/// process then loads its modules without the snapshot.
 pub(crate) fn capture_launch_module_snapshot(
     kernel: &mut SidecarKernel,
     pid: u32,
