@@ -1587,6 +1587,93 @@ fn fs_realpath_matches_host_node() {
     run_isolated_builtin_conformance_test("fs-realpath");
 }
 
+// Huge key lengths and scrypt costs used to reach `vec![0; len]` in the
+// sidecar, where a failed allocation aborts the process and every VM on it.
+fn crypto_sizes_are_bounded_before_allocation_impl() {
+    assert_node_available();
+
+    let cwd = temp_dir("builtin-conformance-crypto-sizes");
+    let entrypoint = cwd.join("entry.mjs");
+    write_fixture(
+        &entrypoint,
+        r#"
+import crypto from "node:crypto";
+
+const code = (fn) => {
+  try {
+    fn();
+    return "ok";
+  } catch (error) {
+    return error.code ?? String(error.message).split(":")[0];
+  }
+};
+const salt = Buffer.from("salt").toString("base64");
+// 128 * r * (N + 2 + p) for N = 1024, r = 8, p = 1.
+const scryptBytes = 1051648;
+
+console.log(
+  JSON.stringify({
+    // Calls the bridge global directly, as hostile guest code can. On main
+    // this aborts the sidecar first, before any other case runs.
+    pbkdf2Bridge: code(() =>
+      _cryptoPbkdf2.applySync(undefined, [salt, salt, 1, 2 ** 50, "sha256"]),
+    ),
+    pbkdf2: code(() => crypto.pbkdf2Sync("a", "salt", 1, 2 ** 30, "sha256")),
+    pbkdf2OverResponse: code(() => crypto.pbkdf2Sync("a", "salt", 1, 200000, "sha256")),
+    pbkdf2UnderResponse: crypto.pbkdf2Sync("a", "salt", 1, 190000, "sha256").length,
+    scryptDefaultMaxmem: code(() => crypto.scryptSync("a", "salt", 64, { N: 2 ** 20 })),
+    scryptRaisedMaxmem: code(() =>
+      crypto.scryptSync("a", "salt", 64, { N: 2 ** 18, maxmem: 2 ** 30 }),
+    ),
+    scryptAtMaxmem: code(() =>
+      crypto.scryptSync("a", "salt", 16, { N: 1024, maxmem: scryptBytes }),
+    ),
+    scryptBelowMaxmem: code(() =>
+      crypto.scryptSync("a", "salt", 16, { N: 1024, maxmem: scryptBytes - 1 }),
+    ),
+    scryptMaxmemZero: crypto.scryptSync("a", "salt", 16, { N: 16, maxmem: 0 }).toString("hex"),
+    scryptKeyLength: code(() => crypto.scryptSync("a", "salt", 2 ** 30)),
+    generateKey: code(() => crypto.generateKeySync("hmac", { length: 2 ** 31 - 1 })),
+    subtleGenerateKey: await crypto.webcrypto.subtle
+      .generateKey({ name: "AES-GCM", length: 2 ** 24 }, true, ["encrypt"])
+      .then(
+        () => "ok",
+        (error) => error.code ?? String(error.message).split(":")[0],
+      ),
+    pbkdf2Small: crypto.pbkdf2Sync("a", "salt", 1, 16, "sha256").toString("hex"),
+    scryptSmall: crypto.scryptSync("a", "salt", 16, { N: 16 }).toString("hex"),
+  }),
+);
+"#,
+    );
+
+    let guest = run_guest_probe("crypto-sizes", &cwd, &entrypoint);
+    assert_eq!(
+        guest,
+        json!({
+            "pbkdf2Bridge": "ERR_AGENTOS_RESOURCE_LIMIT",
+            "pbkdf2": "ERR_AGENTOS_RESOURCE_LIMIT",
+            "pbkdf2OverResponse": "ERR_AGENTOS_RESOURCE_LIMIT",
+            "pbkdf2UnderResponse": 190000,
+            "scryptDefaultMaxmem": "ERR_CRYPTO_INVALID_SCRYPT_PARAMS",
+            "scryptRaisedMaxmem": "ERR_AGENTOS_RESOURCE_LIMIT",
+            "scryptAtMaxmem": "ok",
+            "scryptBelowMaxmem": "ERR_CRYPTO_INVALID_SCRYPT_PARAMS",
+            "scryptMaxmemZero": "f081a45f047150719078705abf0ca4af",
+            "scryptKeyLength": "ERR_AGENTOS_RESOURCE_LIMIT",
+            "generateKey": "ERR_AGENTOS_RESOURCE_LIMIT",
+            "subtleGenerateKey": "ERR_AGENTOS_RESOURCE_LIMIT",
+            "pbkdf2Small": "5fdcb16d14f961d5b8aa675927c24d7d",
+            "scryptSmall": "f081a45f047150719078705abf0ca4af",
+        }),
+    );
+}
+
+#[test]
+fn crypto_sizes_are_bounded_before_allocation() {
+    run_isolated_builtin_conformance_test("crypto-sizes");
+}
+
 fn readline_question_reads_real_stdin_impl() {
     assert_node_available();
 
@@ -6955,6 +7042,7 @@ fn __builtin_conformance_extra_test_runner() {
             fs_write_stream_called_as_function_on_subclass_matches_host_node_impl()
         }
         "fs-realpath" => fs_realpath_matches_host_node_impl(),
+        "crypto-sizes" => crypto_sizes_are_bounded_before_allocation_impl(),
         "readline-question" => readline_question_reads_real_stdin_impl(),
         "tty-stdin-discipline" => tty_stdin_uses_kernel_canonical_and_raw_discipline_impl(),
         "vm-is-context" => vm_is_context_only_accepts_create_context_tagged_sandboxes_impl(),
