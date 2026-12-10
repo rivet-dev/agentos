@@ -107,12 +107,19 @@ async function waitForTrackedExitPromises(
 	if (promises.length === 0) {
 		return;
 	}
-	await Promise.race([
-		Promise.allSettled(promises).then(() => undefined),
-		new Promise<void>((resolve) => {
-			setTimeout(resolve, timeoutMs);
-		}),
-	]);
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		await Promise.race([
+			Promise.allSettled(promises).then(() => undefined),
+			new Promise<void>((resolve) => {
+				timer = setTimeout(resolve, timeoutMs);
+			}),
+		]);
+	} finally {
+		if (timer !== undefined) {
+			clearTimeout(timer);
+		}
+	}
 }
 
 /** Process tree node using the same descriptor shape as process.get/list. */
@@ -1854,23 +1861,31 @@ async function executeHostFunction(
 		throw new Error(validationMessage(parsed.error));
 	}
 
-	return Promise.race([
-		Promise.resolve(definition.execute(parsed.data)),
-		new Promise<never>((_, reject) => {
-			if (definition.timeout === undefined) {
-				return;
-			}
-			setTimeout(
-				() =>
-					reject(
-						new Error(
-							`Host function "${callbackKey}" timed out after ${definition.timeout}ms`,
+	if (definition.timeout === undefined) {
+		return definition.execute(parsed.data);
+	}
+
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		return await Promise.race([
+			Promise.resolve(definition.execute(parsed.data)),
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(
+					() =>
+						reject(
+							new Error(
+								`Host function "${callbackKey}" timed out after ${definition.timeout}ms`,
+							),
 						),
-					),
-				definition.timeout,
-			);
-		}),
-	]);
+					definition.timeout,
+				);
+			}),
+		]);
+	} finally {
+		if (timer !== undefined) {
+			clearTimeout(timer);
+		}
+	}
 }
 
 async function parseHostFunctionInput(
