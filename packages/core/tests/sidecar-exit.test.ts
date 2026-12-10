@@ -1,7 +1,9 @@
 import type { ChildProcess } from "node:child_process";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import coreutils from "@agentos-software/coreutils";
 import { expect, test } from "vitest";
+import { z } from "zod";
 import { AgentOs, SidecarFrameTooLarge, SidecarProcess } from "../src/index.js";
 import { serializeRootFilesystemForSidecar } from "../src/sidecar/rpc-client.js";
 import { SidecarProcessExited } from "../src/sidecar-errors.js";
@@ -48,6 +50,26 @@ function matchesTerminalFailure(
 				matchesTerminalFailure(entry, expected),
 			))
 	);
+}
+
+async function runGuest(
+	vm: AgentOs,
+	command: string,
+	args: string[],
+): Promise<{ exitCode?: number; stdout: string; stderr: string }> {
+	let stdout = "";
+	let stderr = "";
+	const decoder = new TextDecoder();
+	const { pid } = await vm.process.spawn(command, args, {
+		onStdout: (chunk) => {
+			stdout += decoder.decode(chunk);
+		},
+		onStderr: (chunk) => {
+			stderr += decoder.decode(chunk);
+		},
+	});
+	const { exitCode } = await vm.process.wait(pid);
+	return { exitCode, stdout, stderr };
 }
 
 async function disposeOwners(
@@ -280,6 +302,82 @@ test("an oversized request rejects without stopping the sidecar its VMs share", 
 		},
 	);
 }, 60_000);
+
+test("an oversized host function reply rejects without stopping the sidecar its VMs share", async () => {
+	const uncaught: unknown[] = [];
+	const recordUncaught = (error: unknown) => uncaught.push(error);
+	const sidecar = await AgentOs.createSidecar();
+	process.on("uncaughtException", recordUncaught);
+	const placement = { kind: "explicit", handle: sidecar } as const;
+	const sharedPermissions = {
+		fs: "allow",
+		childProcess: "allow",
+		process: "allow",
+		env: "allow",
+		hostFunction: "allow",
+		network: "deny",
+	} as const;
+	const demoHostFunctions = {
+		demo: {
+			load: {
+				inputSchema: z.object({}),
+				execute: () => "x".repeat(17_000_000),
+			},
+			ping: {
+				inputSchema: z.object({}),
+				execute: () => "pong",
+			},
+		},
+	};
+	let oversizedVm: AgentOs | undefined;
+	let bystander: AgentOs | undefined;
+	await bodyWithCleanup(
+		async () => {
+			const software = {
+				defaultSoftware: false,
+				software: [coreutils],
+			} as const;
+			oversizedVm = await AgentOs.create({
+				...software,
+				sidecar: placement,
+				hostFunctions: demoHostFunctions,
+				permissions: sharedPermissions,
+			});
+			bystander = await AgentOs.create({
+				...software,
+				sidecar: placement,
+				permissions: sharedPermissions,
+			});
+
+			const load = await runGuest(oversizedVm, "agentos-demo", ["load"]);
+			expect(load.exitCode, load.stderr).toBe(1);
+			expect(load.stderr).toMatch(
+				/host function result exceeds the maximum sidecar frame size/,
+			);
+
+			const echo = await runGuest(bystander, "sh", ["-c", "echo hello"]);
+			expect(echo.exitCode, echo.stderr).toBe(0);
+			expect(echo.stdout.trim()).toBe("hello");
+
+			const ping = await runGuest(oversizedVm, "agentos-demo", ["ping"]);
+			expect(ping.exitCode, ping.stderr).toBe(0);
+			expect(JSON.parse(ping.stdout)).toEqual({
+				ok: true,
+				result: "pong",
+			});
+
+			expect(uncaught).toEqual([]);
+		},
+		async () => {
+			process.off("uncaughtException", recordUncaught);
+			await disposeOwners([
+				...(oversizedVm ? [{ dispose: () => oversizedVm?.dispose() }] : []),
+				...(bystander ? [{ dispose: () => bystander?.dispose() }] : []),
+				{ dispose: () => sidecar.dispose() },
+			]);
+		},
+	);
+}, 120_000);
 
 // Fast injected control: no native process or resource saturation.
 test("unexpected cleanup fails after every retained owner is attempted", async () => {
