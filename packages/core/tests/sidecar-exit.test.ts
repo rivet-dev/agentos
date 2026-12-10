@@ -1,10 +1,7 @@
 import type { ChildProcess } from "node:child_process";
-import { createWriteStream, existsSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
-import { get as httpsGet } from "node:https";
 import { join, resolve } from "node:path";
-import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
+import coreutils from "@agentos-software/coreutils";
 import { expect, test } from "vitest";
 import { z } from "zod";
 import { AgentOs, SidecarFrameTooLarge, SidecarProcess } from "../src/index.js";
@@ -16,43 +13,6 @@ const REPO_ROOT = fileURLToPath(new URL("../../..", import.meta.url));
 const SIDECAR_BINARY = process.env.AGENTOS_SIDECAR_BIN
 	? resolve(process.env.AGENTOS_SIDECAR_BIN)
 	: join(REPO_ROOT, "target/debug/agentos-sidecar");
-const RELEASE_COREUTILS_URL =
-	"https://releases.rivet.dev/agent-os/latest/software/packages/coreutils/5452e415e456cb0bcb6ef1e89c4521713b6ebfe3472ef0a0488d6c8e741a98de.aospkg";
-
-async function releaseCoreutilsPackage(): Promise<{ packagePath: string }> {
-	const dir = join(REPO_ROOT, "target/test-fixtures/software");
-	const packagePath = join(dir, "coreutils.aospkg");
-	if (!existsSync(packagePath)) {
-		await mkdir(dir, { recursive: true });
-		await new Promise<void>((resolve, reject) => {
-			httpsGet(RELEASE_COREUTILS_URL, (response) => {
-				if (
-					(response.statusCode === 301 || response.statusCode === 302) &&
-					response.headers.location
-				) {
-					httpsGet(response.headers.location, (redirected) => {
-						pipeline(redirected, createWriteStream(packagePath))
-							.then(resolve, reject)
-							.catch(reject);
-					}).on("error", reject);
-					return;
-				}
-				if (response.statusCode !== 200) {
-					reject(
-						new Error(
-							`failed to download coreutils package: HTTP ${response.statusCode}`,
-						),
-					);
-					return;
-				}
-				pipeline(response, createWriteStream(packagePath))
-					.then(resolve, reject)
-					.catch(reject);
-			}).on("error", reject);
-		});
-	}
-	return { packagePath };
-}
 
 // Kills the VM's real sidecar process. This reaches into internals only to find
 // the process; the behavior under test is the public evaluate() result.
@@ -375,7 +335,7 @@ test("an oversized host function reply rejects without stopping the sidecar its 
 		async () => {
 			const software = {
 				defaultSoftware: false,
-				software: [await releaseCoreutilsPackage()],
+				software: [coreutils],
 			} as const;
 			oversizedVm = await AgentOs.create({
 				...software,
