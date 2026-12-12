@@ -1960,7 +1960,9 @@ function spawn(command, args, options) {
 		}
 		if (typeof _registerHandle === "function") {
 			child._handleId = `child:${sessionId}`;
-			child._handleDescription = `child_process: ${command} ${argsArray.join(" ")}`;
+			// Descriptions share one bounded registry per execution, so keep argv
+			// out of them; the child is already running when this registers.
+			child._handleDescription = `child_process: ${command}`;
 			_registerHandle(child._handleId, child._handleDescription, () =>
 				child.kill(),
 			);
