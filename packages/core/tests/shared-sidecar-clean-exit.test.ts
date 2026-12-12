@@ -59,6 +59,31 @@ describe("shared sidecar clean exit", () => {
 		},
 		90_000,
 	);
+
+	it.skipIf(distMissing)(
+		"a script exits on its own after disposing a VM whose host function has not settled",
+		() => {
+			const script = resolve(
+				import.meta.dirname,
+				"fixtures/shared-sidecar-pending-host-function-exit-script.mjs",
+			);
+			const result = spawnSync(process.execPath, [script], {
+				cwd: resolve(import.meta.dirname, ".."),
+				encoding: "utf8",
+				timeout: 30_000,
+			});
+			const diag = `exit=${result.status} signal=${result.signal}\nstdout: ${result.stdout ?? ""}\nstderr: ${(result.stderr ?? "").slice(-800)}`;
+
+			expect(result.stdout ?? "", diag).toContain("SCRIPT_DONE");
+			expect(result.stdout ?? "", diag).not.toContain("DISPOSE_REJECTED");
+			expect(
+				result.signal,
+				`process did not exit on its own.\n${diag}`,
+			).toBeNull();
+			expect(result.status, `non-zero exit.\n${diag}`).toBe(0);
+		},
+		60_000,
+	);
 });
 
 // Linux subreaper asserts the SDK host actually waits for its children; host
