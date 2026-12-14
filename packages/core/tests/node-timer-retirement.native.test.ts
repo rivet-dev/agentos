@@ -53,3 +53,10 @@ test("an expired timer can refresh later and preserves its reference state", asy
 		`let count=0;const timer=setTimeout(()=>{console.log(++count);},1);timer.unref();setTimeout(()=>{timer.refresh();console.log(timer.hasRef());timer.ref();},20);`,
 	);
 }, 30000);
+test("a timer refreshed after its native expiry but before its callback ran fires once", async () => {
+	// The busy loop outlasts the deadline, so the native timer expires while
+	// its callback is still waiting for the guest to yield.
+	await compare(
+		`let count=0;const timer=setTimeout(()=>console.log('fired',++count),1);const until=Date.now()+200;while(Date.now()<until){}console.log(timer.refresh()===timer);`,
+	);
+}, 30000);

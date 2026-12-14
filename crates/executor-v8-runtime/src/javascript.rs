@@ -6188,14 +6188,13 @@ impl LocalBridgeState {
                     Err(error) => timer_dispatch_error(error),
                 }
             }
-            "kernelTimerArm" => {
-                if let Some(timer_id) = args.first().and_then(Value::as_u64) {
-                    if let Err(error) = self.arm_kernel_timer(timer_id) {
-                        return timer_dispatch_error(error);
-                    }
-                }
-                Value::Null
-            }
+            "kernelTimerArm" => match args.first().and_then(Value::as_u64) {
+                Some(timer_id) => match self.arm_kernel_timer(timer_id) {
+                    Ok(()) => Value::Null,
+                    Err(error) => timer_dispatch_error(error),
+                },
+                None => Value::Null,
+            },
             "kernelTimerClear" => {
                 if let Some(timer_id) = args.first().and_then(Value::as_u64) {
                     self.clear_kernel_timer(timer_id);
@@ -9364,6 +9363,25 @@ mod tests {
             .as_str()
             .expect("dispatch error response")
             .contains("ERR_AGENTOS_BRIDGE_DISPATCH_DECODE"));
+    }
+
+    #[test]
+    fn kernel_timer_arm_errors_are_encoded_dispatch_errors() {
+        // The guest decodes every `__bd:` reply with `JSON.parse`, so a failed
+        // arm must come back as an encoded `__bd_error` string, not a raw object.
+        let mut bridge = LocalBridgeState::default();
+        let response = bridge
+            .handle_polyfill_dispatch(&[Value::String(String::from("__bd:kernelTimerArm:[1]"))]);
+        let response: Value = serde_json::from_str(
+            response
+                .as_str()
+                .expect("kernelTimerArm errors must be encoded as a string"),
+        )
+        .expect("kernelTimerArm error response is JSON");
+        assert_eq!(
+            response["__bd_error"]["code"],
+            "ERR_AGENTOS_JAVASCRIPT_TIMER_SESSION"
+        );
     }
 
     #[test]
