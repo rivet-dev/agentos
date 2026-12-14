@@ -243,6 +243,46 @@ describe("VM callbacks on a shared sidecar", () => {
 		expect((await callWho(a.vm)).tenant).toBe("a");
 		expect(calls).toEqual(["b", "a"]);
 	}, 120_000);
+
+	test("disposing a VM does not wait for a host function that has not settled", async () => {
+		const create = await createTenants();
+		const calls: string[] = [];
+		let releasePending = (_value: string) => {};
+		let startedPending = () => {};
+		const started = new Promise<void>((resolve) => {
+			startedPending = resolve;
+		});
+		const a = await create({ hostFunctions: whoFunctions("a", calls) });
+		const b = await create({
+			hostFunctions: {
+				t: {
+					who: {
+						inputSchema: z.object({}),
+						execute: () => {
+							calls.push("b");
+							startedPending();
+							return new Promise<string>((resolve) => {
+								releasePending = resolve;
+							});
+						},
+					},
+				},
+			},
+		});
+
+		const pending = runGuest(b.vm, "agentos-t", ["who"]);
+		pending.catch(() => {});
+		await started;
+		// Teardown must stop waiting for the callback instead of running into
+		// limits.reactor.shutdownDeadlineMs.
+		await b.dispose();
+
+		// The host reply now arrives after teardown and must not disturb the sibling.
+		releasePending("late result of b");
+		await new Promise((resolve) => setImmediate(resolve));
+		expect((await callWho(a.vm)).tenant).toBe("a");
+		expect(calls).toEqual(["b", "a"]);
+	}, 120_000);
 });
 
 describe("independent sidecar lifecycle", () => {
