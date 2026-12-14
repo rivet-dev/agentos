@@ -114,4 +114,41 @@ describe("authoritative process exit reason", () => {
 			await vm.dispose();
 		}
 	}, 20_000);
+
+	it("keeps a killed process's stderr to what the process wrote", async () => {
+		const vm = await AgentOs.create({
+			permissions: { fs: "allow", childProcess: "allow" },
+		});
+		const runKilledProcess = async () => {
+			const ready = Promise.withResolvers<void>();
+			const decoder = new TextDecoder();
+			let stderr = "";
+			const { pid } = await vm.process.spawn(
+				"node",
+				["-e", "console.error('ready'); setInterval(() => {}, 1000);"],
+				{
+					onStderr: (chunk) => {
+						stderr += decoder.decode(chunk, { stream: true });
+						if (stderr.includes("ready")) ready.resolve();
+					},
+				},
+			);
+			await deadline(ready.promise, 5_000);
+			await vm.process.signal(pid, "SIGKILL");
+			const { signal } = await vm.process.wait(pid);
+			return { signal, stderr };
+		};
+		try {
+			// The kill races the runtime's own shutdown output, so repeat it.
+			for (let round = 0; round < 10; round++) {
+				const results = await Promise.all(
+					Array.from({ length: 20 }, runKilledProcess),
+				);
+				for (const result of results)
+					expect(result).toEqual({ signal: "SIGKILL", stderr: "ready\n" });
+			}
+		} finally {
+			await vm.dispose();
+		}
+	}, 60_000);
 });
