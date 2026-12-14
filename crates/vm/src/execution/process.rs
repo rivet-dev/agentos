@@ -1123,6 +1123,16 @@ impl ActiveProcess {
                 Err(error) => return Err(error),
             };
             match polled.event() {
+                // The runtime's report of this signal, not guest output.
+                ActiveExecutionEvent::Stderr(chunk)
+                    if matches!(
+                        self.pending_runtime_exit,
+                        Some(agentos_vm_kernel::process_runtime::ProcessExit::Signaled { .. })
+                    ) && chunk.as_slice()
+                        == super::child_process::SYNTHETIC_V8_TERMINATION_STDERR =>
+                {
+                    drop(polled)
+                }
                 ActiveExecutionEvent::Stdout(_)
                 | ActiveExecutionEvent::Stderr(_)
                 | ActiveExecutionEvent::RoutedStdout(_)
