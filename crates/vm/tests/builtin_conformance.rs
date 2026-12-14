@@ -1587,6 +1587,119 @@ fn fs_realpath_matches_host_node() {
     run_isolated_builtin_conformance_test("fs-realpath");
 }
 
+// Only cases that give the same answer for root and non-root users, so the
+// host side does not depend on who runs the test.
+fn fs_access_mode_matches_host_node_impl() {
+    assert_conformance(
+        "fs-access-mode",
+        r#"
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const { F_OK, R_OK, W_OK, X_OK } = fs.constants;
+const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "access-")));
+const plain = path.join(base, "plain.txt");
+const script = path.join(base, "script.sh");
+fs.writeFileSync(plain, "x");
+fs.chmodSync(plain, 0o644);
+fs.writeFileSync(script, "x");
+fs.chmodSync(script, 0o755);
+fs.symlinkSync(plain, path.join(base, "plain-link"));
+fs.symlinkSync(script, path.join(base, "script-link"));
+process.chdir(base);
+
+const show = (error) =>
+  error
+    ? {
+        code: error.code,
+        errno: error.errno,
+        syscall: error.syscall,
+        path: error.path?.replaceAll(base, "<base>"),
+        message: error.message.replaceAll(base, "<base>"),
+      }
+    : "ok";
+const sync = (fn) => {
+  try {
+    fn();
+    return "ok";
+  } catch (error) {
+    return show(error);
+  }
+};
+
+const cases = {};
+for (const [name, target, mode] of [
+  ["noMode", plain, undefined],
+  ["exists", plain, F_OK],
+  ["readWrite", plain, R_OK | W_OK],
+  ["executeDenied", plain, X_OK],
+  ["executeRelative", "plain.txt", X_OK],
+  ["executeAllowed", script, X_OK],
+  ["linkExecuteDenied", path.join(base, "plain-link"), X_OK],
+  ["linkExecuteAllowed", path.join(base, "script-link"), X_OK],
+  ["directory", base, R_OK | W_OK | X_OK],
+  ["missing", path.join(base, "missing"), R_OK],
+  ["devNull", "/dev/null", R_OK | W_OK],
+]) {
+  cases[name] = {
+    sync: sync(() => fs.accessSync(target, mode)),
+    callback: await new Promise((resolve) =>
+      fs.access(target, mode, (error) => resolve(show(error))),
+    ),
+    promise: await fs.promises.access(target, mode).then(() => "ok", show),
+  };
+}
+
+// Node versions word these validation errors differently; compare the code.
+const code = (fn) => {
+  try {
+    fn();
+    return "ok";
+  } catch (error) {
+    return error.code;
+  }
+};
+const invalidModes = {};
+for (const [name, mode] of [
+  ["outOfRange", 8],
+  ["notNumber", "r"],
+]) {
+  invalidModes[name] = {
+    sync: code(() => fs.accessSync(plain, mode)),
+    callback: code(() => fs.access(plain, mode, () => {})),
+    promise: await fs.promises.access(plain, mode).then(
+      () => "ok",
+      (error) => error.code,
+    ),
+  };
+}
+const badCallback = code(() => fs.access(plain, X_OK, "not a function"));
+
+let returned = false;
+let callbackRanSync;
+const settled = new Promise((resolve) =>
+  fs.access(plain, X_OK, () => {
+    callbackRanSync = !returned;
+    resolve();
+  }),
+);
+returned = true;
+await settled;
+
+console.log(
+  JSON.stringify({ cases, invalidModes, badCallback, callbackRanSync }),
+);
+fs.rmSync(base, { recursive: true, force: true });
+"#,
+    );
+}
+
+#[test]
+fn fs_access_mode_matches_host_node() {
+    run_isolated_builtin_conformance_test("fs-access-mode");
+}
+
 fn readline_question_reads_real_stdin_impl() {
     assert_node_available();
 
@@ -6955,6 +7068,7 @@ fn __builtin_conformance_extra_test_runner() {
             fs_write_stream_called_as_function_on_subclass_matches_host_node_impl()
         }
         "fs-realpath" => fs_realpath_matches_host_node_impl(),
+        "fs-access-mode" => fs_access_mode_matches_host_node_impl(),
         "readline-question" => readline_question_reads_real_stdin_impl(),
         "tty-stdin-discipline" => tty_stdin_uses_kernel_canonical_and_raw_discipline_impl(),
         "vm-is-context" => vm_is_context_only_accepts_create_context_tagged_sandboxes_impl(),

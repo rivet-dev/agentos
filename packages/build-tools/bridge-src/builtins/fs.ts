@@ -732,6 +732,14 @@ function normalizeModeArgument(mode, name = "mode") {
 	}
 	return normalizeNumberArgument(name, mode, { min: 0, max: 4294967295 });
 }
+// Like Node, an omitted access mode means F_OK, and a mode outside
+// R_OK | W_OK | X_OK is rejected before the kernel sees it.
+function normalizeAccessMode(mode) {
+	if (mode === void 0 || mode === null) {
+		return 0;
+	}
+	return normalizeNumberArgument("mode", mode, { max: 7 });
+}
 function normalizeOpenModeArgument(mode) {
 	if (mode === void 0 || mode === null) {
 		return void 0;
@@ -3128,6 +3136,7 @@ var _fs = {
 	mkdir: createBridgeSyncFacade("_fsMkdir", "mkdir"),
 	rmdir: createBridgeSyncFacade("_fsRmdir", "rmdir"),
 	exists: createBridgeSyncFacade("_fsExists"),
+	access: createBridgeSyncFacade("_fsAccess", "access"),
 	stat: createBridgeSyncFacade("_fsStat", "stat"),
 	unlink: createBridgeSyncFacade("_fsUnlink", "unlink"),
 	rename: createBridgeSyncFacade("_fsRename", "rename"),
@@ -3478,10 +3487,11 @@ async function fsRenameAsync(oldPath, newPath) {
 	const newPathStr = normalizePathLike(newPath, "newPath");
 	await _fsAsync.rename.apply(void 0, [oldPathStr, newPathStr]);
 }
-async function fsAccessAsync(path) {
+async function fsAccessAsync(path, mode) {
 	const pathStr = normalizePathLike(path);
+	const modeNum = normalizeAccessMode(mode);
 	try {
-		await _fsAsync.access.apply(void 0, [pathStr]);
+		await _fsAsync.access.apply(void 0, [pathStr, modeNum]);
 	} catch (err) {
 		if (bridgeErrorCode(err) === "ENOENT") {
 			throw createFsError(
@@ -5188,8 +5198,8 @@ var fs = {
 		async glob(pattern, _options) {
 			return fs.globSync(pattern, _options);
 		},
-		async access(path) {
-			return fsAccessAsync(path);
+		async access(path, mode) {
+			return fsAccessAsync(path, mode);
 		},
 		async rm(path, options) {
 			return fs.rmSync(path, options);
@@ -5229,31 +5239,25 @@ var fs = {
 		},
 	},
 	// Compatibility methods
-	accessSync(path) {
-		if (!fs.existsSync(path)) {
-			throw createFsError(
-				"ENOENT",
-				`ENOENT: no such file or directory, access '${path}'`,
-				"access",
-				path,
-			);
-		}
+	accessSync(path, mode) {
+		const pathStr = normalizePathLike(path);
+		const modeNum = normalizeAccessMode(mode);
+		_fs.access.applySyncPromise(void 0, [pathStr, modeNum]);
 	},
 	access(path, mode, callback) {
 		if (typeof mode === "function") {
 			callback = mode;
 			mode = void 0;
 		}
-		if (callback) {
-			try {
-				fs.accessSync(path);
-				callback(null);
-			} catch (e) {
-				callback(e);
-			}
-		} else {
-			return fs.promises.access(path);
+		if (callback === void 0) {
+			return fs.promises.access(path, mode);
 		}
+		const pathStr = normalizePathLike(path);
+		validateCallback(callback, "cb");
+		const modeNum = normalizeAccessMode(mode);
+		settleFsCallback(callback, () =>
+			_fs.access.applySyncPromise(void 0, [pathStr, modeNum]),
+		);
 	},
 	realpathSync: Object.assign(
 		function realpathSync(path, options) {
