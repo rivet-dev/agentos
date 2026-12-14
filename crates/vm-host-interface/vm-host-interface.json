@@ -517,6 +517,7 @@
 		"_fsReadDir": 4194304,
 		"_fsReadDirAsync": 4194304,
 		"_childProcessPoll": 1048576,
+		"_childProcessSpawnStart": 4194304,
 		"_childProcessSpawnSync": 16777216,
 		"_netSocketReadRaw": 524288,
 		"_dgramSocketRecvRaw": 131072,
