@@ -2074,7 +2074,7 @@
 	},
 	{
 		"name": "DEFAULT_BRIDGE_RESPONSE_MAX_BYTES",
-		"path": "crates/executor-v8-runtime/src/bridge.rs",
+		"path": "crates/vm-host-interface/src/lib.rs",
 		"class": "invariant",
 		"rationale": "Per-method bridge response declaration fallback; aggregate response bytes are separately policy-bounded."
 	},
@@ -3540,5 +3540,11 @@
 		"path": "crates/executor-wasm-v8/src/native/pool.rs",
 		"class": "invariant",
 		"rationale": "Upper bound on AGENTOS_V8_WASM_WARM_ISOLATES so a misconfigured knob cannot park unbounded threads."
+	},
+	{
+		"name": "DEFAULT_SCRYPT_MAXMEM_BYTES",
+		"path": "crates/vm/src/execution/javascript/crypto.rs",
+		"class": "invariant",
+		"rationale": "Node's default scrypt maxmem (32 MiB), part of the crypto.scrypt API contract. A guest may raise maxmem per call; limits.jsRuntime.v8HeapLimitMb bounds it."
 	}
 ]

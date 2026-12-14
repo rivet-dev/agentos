@@ -234,6 +234,12 @@ in WebAssembly, so this cap does not apply to Python. Shared WebAssembly
 memory, resizable `ArrayBuffer`s, and growable `SharedArrayBuffer`s are not
 counted toward any cap.
 
+The sidecar runs `crypto.scrypt` for the guest, so the same size also caps the
+memory one scrypt call may use, even when the guest raises `maxmem`. A key from
+`crypto.pbkdf2`, `crypto.scrypt`, `crypto.generateKey` or
+`crypto.subtle.generateKey` has to fit in one bridge response. Larger requests
+fail with `ERR_AGENTOS_RESOURCE_LIMIT` before the sidecar does any work.
+
 ### Sidecar memory
 
 On Linux with glibc, the sidecar returns memory freed by a disposed VM's V8
