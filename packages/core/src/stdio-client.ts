@@ -10,7 +10,10 @@ import type {
 	ProtocolFramePayloadCodec,
 } from "./protocol-frames.js";
 import type { LiveRequestPayload } from "./request-payloads.js";
-import type { SidecarProcessTransport } from "./sidecar-client.js";
+import type {
+	SidecarDisposeOptions,
+	SidecarProcessTransport,
+} from "./sidecar-client.js";
 import { SidecarFrameTooLarge } from "./sidecar-errors.js";
 import { registerSidecarProcessSpawnFactory } from "./sidecar-process.js";
 
@@ -182,55 +185,75 @@ export class StdioSidecarProtocolClient implements SidecarProcessTransport {
 		return await this.protocolClient.waitForEvent(matcher, timeoutMs, options);
 	}
 
-	async dispose(): Promise<void> {
+	async dispose(options?: SidecarDisposeOptions): Promise<void> {
 		let shutdownError: Error | null = null;
-		// Include a blocked shutdown write in the graceful budget. Starting the
-		// exit watcher afterward lets a full control pipe prevent teardown forever.
-		const gracefulExit = this.sidecarProcess.waitForExit(this.gracefulExitMs);
-		const shutdown = await Promise.race([
-			this.protocolClient.shutdown(this.disposedErrorMessage).then(
-				() => ({ type: "written" as const }),
-				(error: unknown) => ({ type: "error" as const, error }),
-			),
-			gracefulExit.then(() => ({ type: "exit" as const })),
-		]);
-		if (shutdown.type === "error") {
-			shutdownError =
-				shutdown.error instanceof Error
-					? shutdown.error
-					: new Error(String(shutdown.error));
-		} else if (
-			shutdown.type === "exit" &&
-			this.child.exitCode === null &&
-			this.child.signalCode === null
-		) {
-			shutdownError = Object.assign(
-				new Error(
-					`sidecar shutdown write exceeded gracefulExitMs=${this.gracefulExitMs}; raise gracefulExitMs to allow a longer shutdown`,
-				),
-				{ code: "ERR_AGENTOS_SIDECAR_SHUTDOWN_TIMEOUT" },
-			);
-		}
-		this.protocolClient.failPermanently(new Error(this.disposedErrorMessage));
-
-		if (!this.child.stdin.destroyed) {
-			try {
-				this.child.stdin.end();
-			} catch {
-				// Stdin may already be closing. The child exit watcher will catch up.
+		let exitCode: number | null;
+		if (options?.immediate) {
+			this.protocolClient.failPermanently(new Error(this.disposedErrorMessage));
+			if (!this.child.stdin.destroyed) {
+				try {
+					this.child.stdin.end();
+				} catch {
+					// Stdin may already be closing. The child exit watcher will catch up.
+				}
 			}
-		}
-		// Keep fd 3 open while the child drains shutdown control work. Closing
-		// its ingress early turns an intentional shutdown into transport failure.
-
-		let exitCode = await gracefulExit;
-		if (exitCode === null && this.child.signalCode === null) {
-			try {
-				this.child.kill("SIGKILL");
-			} catch {
-				// The child may have exited between the timeout and the kill attempt.
+			if (this.child.exitCode === null && this.child.signalCode === null) {
+				try {
+					this.child.kill("SIGKILL");
+				} catch {
+					// The child may have exited between the check and the kill attempt.
+				}
 			}
 			exitCode = await this.sidecarProcess.waitForExit(this.forceExitMs);
+		} else {
+			// Include a blocked shutdown write in the graceful budget. Starting the
+			// exit watcher afterward lets a full control pipe prevent teardown forever.
+			const gracefulExit = this.sidecarProcess.waitForExit(this.gracefulExitMs);
+			const shutdown = await Promise.race([
+				this.protocolClient.shutdown(this.disposedErrorMessage).then(
+					() => ({ type: "written" as const }),
+					(error: unknown) => ({ type: "error" as const, error }),
+				),
+				gracefulExit.then(() => ({ type: "exit" as const })),
+			]);
+			if (shutdown.type === "error") {
+				shutdownError =
+					shutdown.error instanceof Error
+						? shutdown.error
+						: new Error(String(shutdown.error));
+			} else if (
+				shutdown.type === "exit" &&
+				this.child.exitCode === null &&
+				this.child.signalCode === null
+			) {
+				shutdownError = Object.assign(
+					new Error(
+						`sidecar shutdown write exceeded gracefulExitMs=${this.gracefulExitMs}; raise gracefulExitMs to allow a longer shutdown`,
+					),
+					{ code: "ERR_AGENTOS_SIDECAR_SHUTDOWN_TIMEOUT" },
+				);
+			}
+			this.protocolClient.failPermanently(new Error(this.disposedErrorMessage));
+
+			if (!this.child.stdin.destroyed) {
+				try {
+					this.child.stdin.end();
+				} catch {
+					// Stdin may already be closing. The child exit watcher will catch up.
+				}
+			}
+			// Keep fd 3 open while the child drains shutdown control work. Closing
+			// its ingress early turns an intentional shutdown into transport failure.
+
+			exitCode = await gracefulExit;
+			if (exitCode === null && this.child.signalCode === null) {
+				try {
+					this.child.kill("SIGKILL");
+				} catch {
+					// The child may have exited between the timeout and the kill attempt.
+				}
+				exitCode = await this.sidecarProcess.waitForExit(this.forceExitMs);
+			}
 		}
 
 		if (exitCode === null && this.child.signalCode === null) {

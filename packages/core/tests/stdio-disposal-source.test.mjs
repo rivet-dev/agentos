@@ -56,7 +56,7 @@ test('shutdown write cannot prevent the graceful exit deadline from starting',as
  assert.deepEqual(counts(),{waits:2,kills:1,disposed:1});
 });
 
-test('confirmed clean exit before the shutdown write callback is not a timeout',async()=>{
+ test('confirmed clean exit before the shutdown write callback is not a timeout',async()=>{
  const {instance,counts}=fixture([{code:0,signal:null}]);
  let rejectWrite;
  instance.protocolClient.shutdown=()=>new Promise((_,reject)=>{rejectWrite=reject;});
@@ -69,4 +69,20 @@ test('confirmed clean exit before the shutdown write callback is not a timeout',
  await disposal;
  assert.equal(completed,true,'confirmed child exit must not wait for a stalled write callback');
  assert.deepEqual(counts(),{waits:1,kills:0,disposed:1});
+});
+
+test('immediate disposal skips graceful shutdown, sends SIGKILL, and waits for forced exit confirmation',async()=>{
+ let shutdownCalls=0;
+ const {instance,child,counts}=fixture([{code:null,signal:'SIGKILL'}]);
+ instance.protocolClient.shutdown=async()=>{shutdownCalls++;};
+ await instance.dispose({immediate:true});
+ assert.equal(shutdownCalls,0);
+ assert.equal(child.signalCode,'SIGKILL');
+ assert.deepEqual(counts(),{waits:1,kills:1,disposed:1});
+});
+
+test('immediate disposal rejects with ERR_AGENTOS_SIDECAR_EXIT_UNCONFIRMED when forced exit times out',async()=>{
+ const {instance,counts}=fixture([{code:null,signal:null}]);
+ await assert.rejects(instance.dispose({immediate:true}),{code:'ERR_AGENTOS_SIDECAR_EXIT_UNCONFIRMED'});
+ assert.deepEqual(counts(),{waits:1,kills:1,disposed:0});
 });

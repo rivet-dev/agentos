@@ -2761,7 +2761,9 @@ export class AgentOs {
 		}
 		const hostFunctions = resolvedHostFunctions;
 
-		const createVmAdmin = async (): Promise<AgentOsVmAdmin> => {
+		const createVmAdmin = async (
+			sharedFromPrepare?: SharedSidecarNativeProcess,
+		): Promise<AgentOsVmAdmin> => {
 			// The `/opt/agentos` projection is built by the sidecar from the
 			// forwarded `packages` (it owns the staging dir + read-only mount, and
 			// runtime `linkSoftware` appends to that live dir). The client no longer
@@ -2805,7 +2807,9 @@ export class AgentOs {
 					});
 				// Reuse the sidecar handle's single shared native process; this VM
 				// becomes another tenant of it rather than spawning its own process.
-				const shared = await ensureSharedSidecarNativeProcess(sidecar);
+				const shared =
+					sharedFromPrepare ??
+					(await ensureSharedSidecarNativeProcess(sidecar));
 				client = shared.client;
 				const session = shared.session;
 				nativeSession = session;
@@ -3016,8 +3020,12 @@ export class AgentOs {
 		let createdVm!: AgentOs;
 
 		try {
+			let sharedNativeProcess: SharedSidecarNativeProcess | undefined;
 			sidecarLease = await leaseAgentOsSidecarVm(sidecar, {
-				createVm: async () => createVmAdmin(),
+				prepare: async () => {
+					sharedNativeProcess = await ensureSharedSidecarNativeProcess(sidecar);
+				},
+				createVm: async () => createVmAdmin(sharedNativeProcess),
 			});
 			const vmAdmin = sidecarLease.admin;
 
@@ -6036,6 +6044,14 @@ async function resolveAgentOsSidecar(
 interface CreateInProcessSidecarTransportOptions<
 	TVmAdmin extends InProcessSidecarVmAdmin,
 > {
+	/**
+	 * Optional pre-VM bootstrap step (such as spawning and authenticating the
+	 * shared native sidecar process). While this runs, no VM exists on the
+	 * sidecar yet, so `sidecar.dispose()` can fence/abort bootstrap and wait
+	 * for the lease to unwind instead of rejecting with
+	 * `ERR_AGENTOS_SIDECAR_CREATION_PENDING`.
+	 */
+	prepare?(): Promise<void>;
 	createVm(
 		sessionBootstrap: AgentOsSidecarSessionBootstrap,
 		vmBootstrap: AgentOsSidecarVmBootstrap,
@@ -6049,6 +6065,7 @@ interface InProcessSidecarTransport<TVmAdmin extends InProcessSidecarVmAdmin>
 
 interface AgentOsSidecarLeaseRecord {
 	creating?: boolean;
+	bootstrapSettled?: Promise<void>;
 	dispose(): Promise<void>;
 	releaseAfterOwnerExit?(): void;
 }
@@ -6074,6 +6091,10 @@ interface AgentOsSidecarState {
 	 */
 	nativeProcess?: Promise<SharedSidecarNativeProcess>;
 	nativeClient?: SidecarProcess;
+	/** True while the initial binary resolution/spawn/handshake is still pending. */
+	nativeHandshakePending?: boolean;
+	/** True when the initial handshake failed so no session was established. */
+	nativeHandshakeFailed?: boolean;
 	/** True only while the native disposer owns graceful exit and escalation. */
 	nativeDisposalActive?: boolean;
 	/**
@@ -6274,7 +6295,16 @@ function ensureSharedSidecarNativeProcess(
 ): Promise<SharedSidecarNativeProcess> {
 	const state = getSidecarState(sidecar);
 	if (!state.nativeProcess) {
+		if (state.description.state !== "ready") {
+			return Promise.reject(
+				new Error(
+					`Cannot start native sidecar ${state.description.sidecarId} while it is ${state.description.state}`,
+				),
+			);
+		}
 		ensureSidecarProcessExitCleanup();
+		state.nativeHandshakePending = true;
+		state.nativeHandshakeFailed = false;
 		// Assigned before the first await below can observe it.
 		let pending!: Promise<SharedSidecarNativeProcess>;
 		pending = (async () => {
@@ -6284,20 +6314,40 @@ function ensureSharedSidecarNativeProcess(
 			} catch (error) {
 				// Nothing was spawned. A later acquisition retries resolution, for
 				// example after a transient sidecar download failure.
-				if (state.nativeProcess === pending) state.nativeProcess = undefined;
+				if (state.nativeProcess === pending) {
+					state.nativeProcess = undefined;
+					state.nativeHandshakePending = false;
+				}
 				throw error;
 			}
-			const client = SidecarProcess.spawn({
-				cwd: REPO_ROOT,
-				command,
-				args: sidecarRuntimeArgs(state.runtime),
-			});
+			if (state.description.state !== "ready") {
+				if (state.nativeProcess === pending) {
+					state.nativeProcess = undefined;
+					state.nativeHandshakePending = false;
+				}
+				throw new Error("agentOS sidecar disposal began during VM creation");
+			}
+			let client: SidecarProcess;
+			try {
+				client = SidecarProcess.spawn({
+					cwd: REPO_ROOT,
+					command,
+					args: sidecarRuntimeArgs(state.runtime),
+				});
+			} catch (error) {
+				if (state.nativeProcess === pending) {
+					state.nativeProcess = undefined;
+					state.nativeHandshakePending = false;
+				}
+				throw error;
+			}
 			// Track the child immediately — BEFORE the handshake await — so a
 			// failed `authenticateAndOpenSession()` can still reap it (otherwise
 			// the spawned child is untracked, unreapable, and pins the loop).
 			state.nativeClient = client;
-			state.sharedChild = sidecarChildHandle(client);
-			if (!state.sharedChild) {
+			const child = sidecarChildHandle(client);
+			state.sharedChild = child;
+			if (!child) {
 				// We reached into @rivet-dev/agentos internals to get the child for
 				// idle-unref. If that shape ever changes this returns undefined and
 				// the optimization silently stops working (one-shot scripts would
@@ -6312,11 +6362,11 @@ function ensureSharedSidecarNativeProcess(
 			applySharedSidecarHold(state);
 			try {
 				const session = await client.authenticateAndOpenSession();
+				state.nativeHandshakePending = false;
 				// A transport that fails for good (process exit, silence watchdog,
 				// event buffer overflow, undecodable frame) leaves the VMs out of
 				// reach. Fence admission and retain the failed owner. A later shared
 				// acquisition drains it before replacing the pool generation.
-				const child = state.sharedChild;
 				client.onClose((error) => {
 					if (!state.nativeDisposalActive) {
 						state.nativeFailure ??= { error, reported: false };
@@ -6328,11 +6378,16 @@ function ensureSharedSidecarNativeProcess(
 				});
 				return { client, session };
 			} catch (error) {
-				// Authentication failure is not proof of child exit. Preserve the
-				// spawned client so explicit disposal can drain and reap it even
-				// though the session promise rejected.
-				state.nativeFailure ??= { error, reported: false };
-				state.description.state = "disposing";
+				// Authentication failure is not proof of child exit. Terminate any
+				// still-running unauthenticated child and preserve the spawned client
+				// so explicit disposal can wait for and confirm its exit.
+				state.nativeHandshakePending = false;
+				state.nativeHandshakeFailed = true;
+				if (!state.nativeDisposalActive) {
+					state.nativeFailure ??= { error, reported: false };
+					state.description.state = "disposing";
+					child?.kill?.("SIGKILL");
+				}
 				throw error;
 			}
 		})();
@@ -6345,16 +6400,37 @@ function ensureSharedSidecarNativeProcess(
 /** Dispose a sidecar handle's shared native process, if one was spawned. */
 async function disposeSharedSidecarNativeProcess(
 	state: AgentOsSidecarState,
+	options?: { immediate?: boolean },
 ): Promise<void> {
 	const pending = state.nativeProcess;
 	if (!pending) {
 		return;
 	}
-	const child = state.sharedChild;
+	let client = state.nativeClient;
+	if (!client) {
+		try {
+			client = (await pending).client;
+		} catch {
+			if (!state.nativeClient) {
+				if (state.nativeProcess === pending) {
+					state.nativeProcess = undefined;
+					state.sharedChild = undefined;
+					state.nativeHandshakePending = false;
+					state.nativeHandshakeFailed = false;
+				}
+				return;
+			}
+			client = state.nativeClient;
+		}
+	}
+	const child = state.sharedChild ?? sidecarChildHandle(client);
 	try {
-		const client = state.nativeClient ?? (await pending).client;
 		state.nativeDisposalActive = true;
-		await client.dispose();
+		if (options?.immediate) {
+			await client.dispose({ immediate: true });
+		} else {
+			await client.dispose();
+		}
 	} catch (error) {
 		// A reported shutdown/nonzero-exit error does not imply cleanup failed.
 		// Node records these fields only after the child has exited. Without
@@ -6364,6 +6440,8 @@ async function disposeSharedSidecarNativeProcess(
 				state.nativeProcess = undefined;
 				state.nativeClient = undefined;
 				state.sharedChild = undefined;
+				state.nativeHandshakePending = false;
+				state.nativeHandshakeFailed = false;
 			}
 		}
 		throw error;
@@ -6374,6 +6452,8 @@ async function disposeSharedSidecarNativeProcess(
 		state.nativeProcess = undefined;
 		state.nativeClient = undefined;
 		state.sharedChild = undefined;
+		state.nativeHandshakePending = false;
+		state.nativeHandshakeFailed = false;
 	}
 }
 
@@ -6424,6 +6504,37 @@ export class AgentOsSidecar {
 						{ code: "ERR_AGENTOS_SIDECAR_CREATION_PENDING" },
 					);
 				}
+				const hadNativeOwner = state.nativeProcess !== undefined;
+				let nativeDisposalAttempted = false;
+				// If the native sidecar never completed its handshake (still pending or
+				// already failed), no session or VMs exist on it. Terminate it at once
+				// so bootstrapping leases waiting on the handshake reject immediately
+				// rather than waiting on the 30s silence watchdog or 5s graceful budget.
+				if (
+					hadNativeOwner &&
+					(state.nativeHandshakePending || state.nativeHandshakeFailed)
+				) {
+					nativeDisposalAttempted = true;
+					try {
+						await disposeSharedSidecarNativeProcess(state, { immediate: true });
+					} catch (error) {
+						errors.push(error);
+					}
+				}
+				const pendingBootstraps = [...state.activeLeases]
+					.map((lease) => lease.bootstrapSettled)
+					.filter((promise): promise is Promise<void> => promise !== undefined);
+				if (pendingBootstraps.length > 0) {
+					await Promise.all(pendingBootstraps);
+				}
+				if ([...state.activeLeases].some((lease) => lease.creating)) {
+					throw Object.assign(
+						new Error(
+							"agentOS sidecar VM creation is pending; retain this owner and retry disposal after creation settles",
+						),
+						{ code: "ERR_AGENTOS_SIDECAR_CREATION_PENDING" },
+					);
+				}
 				for (const lease of [...state.activeLeases]) {
 					try {
 						await lease.dispose();
@@ -6438,13 +6549,18 @@ export class AgentOsSidecar {
 				state.description.activeVmCount = state.activeLeases.size;
 				// Explicit process teardown is the final cleanup boundary even when a
 				// VM's own teardown failed (for example a quarantined generation).
-				const hadNativeOwner = state.nativeProcess !== undefined;
-				try {
-					await disposeSharedSidecarNativeProcess(state);
-				} catch (error) {
-					errors.push(error);
+				if (!nativeDisposalAttempted && state.nativeProcess !== undefined) {
+					nativeDisposalAttempted = true;
+					try {
+						await disposeSharedSidecarNativeProcess(state);
+					} catch (error) {
+						errors.push(error);
+					}
 				}
-				if (hadNativeOwner && !state.nativeProcess) {
+				if (
+					(hadNativeOwner || nativeDisposalAttempted) &&
+					!state.nativeProcess
+				) {
 					for (const lease of state.activeLeases)
 						lease.releaseAfterOwnerExit?.();
 					state.activeLeases.clear();
@@ -6703,8 +6819,13 @@ async function leaseAgentOsSidecarVm<TVmAdmin extends InProcessSidecarVmAdmin>(
 		});
 		return disposePromise;
 	};
+	let resolveBootstrap!: () => void;
+	const bootstrapSettled = new Promise<void>((resolve) => {
+		resolveBootstrap = resolve;
+	});
 	const leaseRecord: AgentOsSidecarLeaseRecord = {
-		creating: true,
+		creating: false,
+		bootstrapSettled,
 		dispose: disposeLease,
 		releaseAfterOwnerExit: releaseHold,
 	};
@@ -6715,6 +6836,18 @@ async function leaseAgentOsSidecarVm<TVmAdmin extends InProcessSidecarVmAdmin>(
 		const session = await client.createOwnershipSession({
 			placement: cloneSidecarPlacement(state.description.placement),
 		});
+		if (state.description.state !== "ready") {
+			throw new Error("agentOS sidecar disposal began during VM creation");
+		}
+		if (options.prepare) {
+			await options.prepare();
+			if (state.description.state !== "ready") {
+				throw new Error("agentOS sidecar disposal began during VM creation");
+			}
+		}
+		leaseRecord.creating = true;
+		leaseRecord.bootstrapSettled = undefined;
+		resolveBootstrap();
 		const vm = await session.createVm();
 		const admin = transport?.getVmAdmin(vm.vmId);
 		if (!admin) {
@@ -6736,6 +6869,8 @@ async function leaseAgentOsSidecarVm<TVmAdmin extends InProcessSidecarVmAdmin>(
 			);
 		} finally {
 			leaseRecord.creating = false;
+			leaseRecord.bootstrapSettled = undefined;
+			resolveBootstrap();
 		}
 		throw error;
 	}
