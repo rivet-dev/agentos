@@ -106,3 +106,45 @@ for(const bootstrap of [false,true]) test(`actual ${bootstrap?'bootstrap failure
  await sidecar.dispose();assert.equal(calls,2);assert.equal(state.nativeClient,undefined);
  assert.equal(sidecar.describe().state,'disposed');
 });
+
+test('disposal while handshake is pending terminates immediately without waiting for handshake',async()=>{
+ const handshake=deferred();let disposeOptions;let kills=0;
+ const child={exitCode:null,signalCode:null,kill(){kills++;child.signalCode='SIGKILL';return true;}};
+ const client={
+  protocolClient:{child},
+  authenticateAndOpenSession(){return handshake.promise;},
+  onClose(){},
+  async dispose(options){disposeOptions=options;child.kill('SIGKILL');handshake.reject(new Error('sidecar client disposed'));},
+ };
+ const {api,sidecar,state}=fixture(client);
+ const pending=api.ensureSharedSidecarNativeProcess(sidecar);
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(state.nativeHandshakePending,true);
+ await sidecar.dispose();
+ await assert.rejects(pending,/sidecar client disposed/);
+ assert.equal(disposeOptions?.immediate,true);
+ assert.equal(kills,1);
+ assert.equal(state.nativeProcess,undefined);
+ assert.equal(sidecar.describe().state,'disposed');
+});
+
+test('disposal before binary resolution finishes prevents SidecarProcess.spawn from running',async()=>{
+ const binaryGate=deferred();let spawns=0;
+ const sourceProcess={...process,env:{...process.env,AGENTOS_SIDECAR_BIN:'/injected-never-executed'},on(){return this;}};
+ const context={module:{exports:{}},console,process:sourceProcess,URL,Error,AggregateError,Promise,AbortController,Buffer,setTimeout,clearTimeout,require(name){
+  if(name==='./sidecar/rpc-client.js')return {SidecarProcess:{spawn(){spawns++;throw new Error('must not spawn after disposal began');}}};
+  if(name==='./sidecar/binary.js')return {resolvePublishedSidecarBinary(){return '/injected-never-executed';},resolveSidecarBinary(){return binaryGate.promise;}};
+  if(name.startsWith('node:'))return nativeRequire(name);
+  return {};
+ }};
+ vm.runInNewContext(code,context);
+ const api=context.module.exports;
+ const sidecar=new api.AgentOsSidecar('test-pre-spawn',{kind:'explicit',sidecarId:'test-pre-spawn'});
+ const pending=api.ensureSharedSidecarNativeProcess(sidecar);
+ const disposing=sidecar.dispose();
+ binaryGate.resolve('/injected-never-executed');
+ await disposing;
+ await assert.rejects(pending,/disposal began during VM creation/);
+ assert.equal(spawns,0);
+ assert.equal(sidecar.describe().state,'disposed');
+});

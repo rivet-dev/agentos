@@ -7,6 +7,15 @@ import type {
 } from "./protocol-frames.js";
 import type { LiveRequestPayload } from "./request-payloads.js";
 
+export interface SidecarDisposeOptions {
+	/**
+	 * Skip graceful protocol shutdown and `gracefulExitMs`, immediately
+	 * terminating the child process and waiting up to `forceExitMs` for
+	 * confirmed exit. Used when no session has been established yet.
+	 */
+	immediate?: boolean;
+}
+
 export interface SidecarProcessTransport {
 	setSidecarRequestHandler(handler: LiveSidecarRequestHandler | null): void;
 	onEvent(handler: (event: LiveEventFrame) => void): () => void;
@@ -23,5 +32,5 @@ export interface SidecarProcessTransport {
 		},
 	): Promise<LiveEventFrame>;
 	failPermanently(error: Error): void;
-	dispose(): Promise<void>;
+	dispose(options?: SidecarDisposeOptions): Promise<void>;
 }

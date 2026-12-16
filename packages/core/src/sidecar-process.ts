@@ -44,7 +44,10 @@ import type {
 	LiveGuestDirEntry,
 	LiveResponsePayload,
 } from "./response-payloads.js";
-import type { SidecarProcessTransport } from "./sidecar-client.js";
+import type {
+	SidecarDisposeOptions,
+	SidecarProcessTransport,
+} from "./sidecar-client.js";
 import { SidecarProcessExited } from "./sidecar-errors.js";
 import type {
 	LiveGuestFilesystemStat,
@@ -2098,8 +2101,12 @@ export class SidecarProcess {
 		return response.payload;
 	}
 
-	async dispose(): Promise<void> {
-		await this.protocolClient.dispose();
+	async dispose(options?: SidecarDisposeOptions): Promise<void> {
+		if (options) {
+			await this.protocolClient.dispose(options);
+		} else {
+			await this.protocolClient.dispose();
+		}
 	}
 
 	private async sendRequest(input: {
