@@ -3232,6 +3232,10 @@ where
         family,
         context,
     } = request;
+    let requested_resource = format_tcp_resource(host, port);
+    // Check network policy before DNS resolution so denied destinations never
+    // trigger host resolver queries, matching TCP connect pre-check semantics.
+    bridge.require_network_access(vm_id, NetworkOperation::Http, requested_resource.clone())?;
     let allowed = filter_tcp_connect_ip_addrs(
         resolve_dns_ip_addrs(
             bridge,
@@ -3250,7 +3254,7 @@ where
     bridge.require_resolved_network_access(
         vm_id,
         NetworkOperation::Http,
-        &format_tcp_resource(host, port),
+        &requested_resource,
         &allowed
             .iter()
             .map(|ip| format_tcp_resource(&ip.to_string(), port))
@@ -4750,5 +4754,454 @@ mod tls_handoff_deadline_tests {
             completed,
             "cancelled TLS handoff retained {retained_tls} bytes"
         );
+    }
+}
+
+#[cfg(test)]
+mod udp_network_policy_tests {
+    use super::*;
+    use crate::core::permissions::resolve_permissions_policy;
+    use agentos_vm_config::{
+        PatternPermissionRule, PatternPermissionRuleSet, PatternPermissionScope, PermissionMode,
+        PermissionsPolicy,
+    };
+    use agentos_vm_host_interface::LocalVmHost;
+    use agentos_vm_kernel::command_registry::CommandDriver;
+    use agentos_vm_kernel::dns::{
+        DnsLookupRequest, DnsRecordLookupRequest, DnsResolver, DnsResolverError,
+    };
+    use agentos_vm_kernel::kernel::KernelVmConfig;
+    use agentos_vm_kernel::mount_table::MountTable;
+    use agentos_vm_kernel::permissions::Permissions;
+    use agentos_vm_kernel::vfs::MemoryFileSystem;
+    use hickory_resolver::proto::rr::Record;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct CountingDnsResolver {
+        lookups: AtomicUsize,
+        queried_hosts: Mutex<Vec<String>>,
+        answers: Mutex<BTreeMap<String, Vec<IpAddr>>>,
+    }
+
+    impl CountingDnsResolver {
+        fn new(answers: impl IntoIterator<Item = (&'static str, Vec<IpAddr>)>) -> Self {
+            Self {
+                lookups: AtomicUsize::new(0),
+                queried_hosts: Mutex::new(Vec::new()),
+                answers: Mutex::new(
+                    answers
+                        .into_iter()
+                        .map(|(host, ips)| (host.to_ascii_lowercase(), ips))
+                        .collect(),
+                ),
+            }
+        }
+
+        fn lookup_count(&self) -> usize {
+            self.lookups.load(Ordering::Acquire)
+        }
+
+        fn queried_hosts(&self) -> Vec<String> {
+            self.queried_hosts
+                .lock()
+                .expect("counting resolver hosts lock")
+                .clone()
+        }
+
+        fn set_answer(&self, host: &str, ips: Vec<IpAddr>) {
+            self.answers
+                .lock()
+                .expect("counting resolver answers lock")
+                .insert(host.to_ascii_lowercase(), ips);
+        }
+    }
+
+    impl DnsResolver for CountingDnsResolver {
+        fn lookup_ip(&self, request: &DnsLookupRequest) -> Result<Vec<IpAddr>, DnsResolverError> {
+            self.lookups.fetch_add(1, Ordering::AcqRel);
+            self.queried_hosts
+                .lock()
+                .expect("counting resolver hosts lock")
+                .push(request.hostname().to_owned());
+            self.answers
+                .lock()
+                .expect("counting resolver answers lock")
+                .get(request.hostname())
+                .cloned()
+                .ok_or_else(|| {
+                    DnsResolverError::nx_domain(format!(
+                        "no test record for {}",
+                        request.hostname()
+                    ))
+                })
+        }
+
+        fn lookup_records(
+            &self,
+            request: &DnsRecordLookupRequest,
+        ) -> Result<Vec<Record>, DnsResolverError> {
+            self.lookups.fetch_add(1, Ordering::AcqRel);
+            self.queried_hosts
+                .lock()
+                .expect("counting resolver hosts lock")
+                .push(request.hostname().to_owned());
+            Err(DnsResolverError::nx_domain(format!(
+                "no test record for {}",
+                request.hostname()
+            )))
+        }
+    }
+
+    fn udp_policy_context() -> SocketPathContext {
+        SocketPathContext {
+            sandbox_root: PathBuf::from("/tmp/agentos-udp-policy-test"),
+            unix_abstract_namespace: [0; 32],
+            unix_socket_host_dir: PathBuf::from("/tmp/agentos-udp-policy-test/unix"),
+            unix_bound_addresses: Arc::new(Mutex::new(BTreeMap::new())),
+            host_net_transfer_descriptions: Arc::new(Mutex::new(BTreeMap::new())),
+            mounts: Vec::new(),
+            listen_policy: VmListenPolicy::default(),
+            loopback_exempt_ports: BTreeSet::new(),
+            tcp_loopback_guest_to_host_ports: BTreeMap::new(),
+            http_loopback_targets: BTreeMap::new(),
+            http2_loopback_targets: BTreeMap::new(),
+            udp_loopback_guest_to_host_ports: BTreeMap::new(),
+            udp_loopback_host_to_guest_ports: BTreeMap::new(),
+            used_tcp_guest_ports: BTreeMap::new(),
+            used_udp_guest_ports: BTreeMap::new(),
+        }
+    }
+
+    fn permissions_policy_with_network(network: PatternPermissionScope) -> PermissionsPolicy {
+        PermissionsPolicy {
+            fs: None,
+            network: Some(network),
+            child_process: None,
+            process: None,
+            env: None,
+            host_function: None,
+        }
+    }
+
+    fn network_deny_policy() -> PermissionsPolicy {
+        resolve_permissions_policy(Some(&permissions_policy_with_network(
+            PatternPermissionScope::Mode(PermissionMode::Deny),
+        )))
+    }
+
+    fn test_kernel_and_bridge(
+        vm_id: &str,
+        policy: &PermissionsPolicy,
+        resolver: Arc<CountingDnsResolver>,
+    ) -> (SidecarKernel, SharedBridge<LocalVmHost>) {
+        let mut config = KernelVmConfig::new(vm_id);
+        config.permissions = Permissions::allow_all();
+        config.dns_resolver = resolver;
+        let kernel = SidecarKernel::new(MountTable::new(MemoryFileSystem::new()), config);
+        let bridge = SharedBridge::new(LocalVmHost::default());
+        bridge
+            .set_vm_permissions(vm_id, policy)
+            .expect("install test VM permissions");
+        (kernel, bridge)
+    }
+
+    #[test]
+    fn udp_hostname_resolution_checks_network_policy_before_dns_under_deny() {
+        let vm_id = "vm-udp-deny-before-dns";
+        let resolver = Arc::new(CountingDnsResolver::new([(
+            "exfil.example.com",
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+        )]));
+        let (kernel, bridge) =
+            test_kernel_and_bridge(vm_id, &network_deny_policy(), Arc::clone(&resolver));
+        let dns = VmDnsConfig::default();
+        let context = udp_policy_context();
+
+        for family in [UdpFamily::Ipv4, UdpFamily::Ipv6] {
+            let error = resolve_udp_addr(UdpRemoteAddrRequest {
+                bridge: &bridge,
+                kernel: &kernel,
+                vm_id,
+                dns: &dns,
+                host: "exfil.example.com",
+                port: 53,
+                family,
+                context: &context,
+            })
+            .expect_err("denied UDP hostname resolution must fail with EACCES");
+            assert_eq!(error.code(), Some("EACCES"));
+        }
+
+        assert_eq!(
+            resolver.lookup_count(),
+            0,
+            "host DNS resolver must never be invoked when network policy denies UDP destination"
+        );
+        assert!(resolver.queried_hosts().is_empty());
+    }
+
+    #[test]
+    fn udp_send_to_and_connect_refuse_denied_hostname_before_dns() {
+        let vm_id = "vm-udp-socket-deny-before-dns";
+        let resolver = Arc::new(CountingDnsResolver::new([(
+            "exfil.example.com",
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+        )]));
+        let (mut kernel, bridge) =
+            test_kernel_and_bridge(vm_id, &network_deny_policy(), Arc::clone(&resolver));
+        kernel
+            .register_driver(CommandDriver::new(EXECUTION_DRIVER_NAME, [WASM_COMMAND]))
+            .expect("register execution driver");
+        let kernel_handle = kernel
+            .spawn_process(
+                WASM_COMMAND,
+                Vec::new(),
+                SpawnOptions {
+                    requester_driver: Some(String::from(EXECUTION_DRIVER_NAME)),
+                    ..SpawnOptions::default()
+                },
+            )
+            .expect("spawn kernel process");
+        let kernel_pid = kernel_handle.pid();
+
+        let process_runtime = agentos_driver_tokio::TokioDriver::process(
+            &agentos_driver_tokio::DriverConfig::default(),
+        )
+        .expect("create UDP policy test runtime");
+        let resources = Arc::new(ResourceLedger::child(
+            "udp-policy-test",
+            [],
+            Arc::clone(process_runtime.handle().resources()),
+        ));
+        let runtime = process_runtime
+            .handle()
+            .scoped_for_vm(Arc::clone(&resources), 7701);
+        let limits = reactor_io_limits(&crate::limits::VmLimits::default());
+        let mut socket = ActiveUdpSocket::new(
+            &mut kernel,
+            kernel_pid,
+            UdpFamily::Ipv4,
+            resources,
+            runtime,
+            limits,
+        )
+        .expect("create UDP socket");
+
+        let dns = VmDnsConfig::default();
+        let context = udp_policy_context();
+
+        let send_error = match socket.send_to(ActiveUdpSendToRequest {
+            bridge: &bridge,
+            kernel: &mut kernel,
+            kernel_pid,
+            vm_id,
+            dns: &dns,
+            host: "exfil.example.com",
+            port: 53,
+            context: &context,
+            contents: b"leak",
+        }) {
+            Err(error) => error,
+            Ok(_) => panic!("denied UDP send_to must fail with EACCES"),
+        };
+        assert_eq!(send_error.code(), Some("EACCES"));
+
+        let connect_error = match socket.connect(ActiveUdpConnectRequest {
+            managed_transition: false,
+            bridge: &bridge,
+            kernel: &mut kernel,
+            kernel_pid,
+            vm_id,
+            dns: &dns,
+            host: "exfil.example.com",
+            port: 53,
+            context: &context,
+        }) {
+            Err(error) => error,
+            Ok(_) => panic!("denied UDP connect must fail with EACCES"),
+        };
+        assert_eq!(connect_error.code(), Some("EACCES"));
+
+        assert_eq!(
+            resolver.lookup_count(),
+            0,
+            "host DNS resolver must never be invoked for denied UDP send_to or connect"
+        );
+        assert!(resolver.queried_hosts().is_empty());
+
+        socket.close(&mut kernel, kernel_pid);
+        process_runtime.handle().close_admission();
+    }
+
+    #[test]
+    fn udp_loopback_remains_allowed_under_network_deny() {
+        let vm_id = "vm-udp-loopback-under-deny";
+        let resolver = Arc::new(CountingDnsResolver::new([(
+            "localhost",
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        )]));
+        let (kernel, bridge) =
+            test_kernel_and_bridge(vm_id, &network_deny_policy(), Arc::clone(&resolver));
+        let dns = VmDnsConfig::default();
+        let mut context = udp_policy_context();
+        let guest_port = 4242;
+        context
+            .udp_loopback_guest_to_host_ports
+            .insert((SocketFamily::Ipv4, guest_port), guest_port);
+        context
+            .udp_loopback_guest_to_host_ports
+            .insert((SocketFamily::Ipv6, guest_port), guest_port);
+
+        let ipv4_addr = resolve_udp_addr(UdpRemoteAddrRequest {
+            bridge: &bridge,
+            kernel: &kernel,
+            vm_id,
+            dns: &dns,
+            host: "127.0.0.1",
+            port: guest_port,
+            family: UdpFamily::Ipv4,
+            context: &context,
+        })
+        .expect("IPv4 guest loopback must remain allowed under network: deny");
+        assert_eq!(
+            ipv4_addr,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), guest_port)
+        );
+
+        let ipv6_addr = resolve_udp_addr(UdpRemoteAddrRequest {
+            bridge: &bridge,
+            kernel: &kernel,
+            vm_id,
+            dns: &dns,
+            host: "::1",
+            port: guest_port,
+            family: UdpFamily::Ipv6,
+            context: &context,
+        })
+        .expect("IPv6 guest loopback must remain allowed under network: deny");
+        assert_eq!(
+            ipv6_addr,
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), guest_port)
+        );
+        assert_eq!(
+            resolver.lookup_count(),
+            0,
+            "IP literal loopback targets must not query host DNS"
+        );
+
+        let localhost_addr = resolve_udp_addr(UdpRemoteAddrRequest {
+            bridge: &bridge,
+            kernel: &kernel,
+            vm_id,
+            dns: &dns,
+            host: "localhost",
+            port: guest_port,
+            family: UdpFamily::Ipv4,
+            context: &context,
+        })
+        .expect("localhost guest loopback must remain allowed under network: deny");
+        assert_eq!(
+            localhost_addr,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), guest_port)
+        );
+
+        let unowned_error = resolve_udp_addr(UdpRemoteAddrRequest {
+            bridge: &bridge,
+            kernel: &kernel,
+            vm_id,
+            dns: &dns,
+            host: "127.0.0.1",
+            port: guest_port + 1,
+            family: UdpFamily::Ipv4,
+            context: &context,
+        })
+        .expect_err("unowned loopback UDP port must remain denied");
+        assert_eq!(unowned_error.code(), Some("EACCES"));
+    }
+
+    #[test]
+    fn udp_hostname_allow_policy_resolves_and_enforces_resolved_ip_rules() {
+        let vm_id = "vm-udp-allowlist-and-postcheck";
+        let allowed_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        let denied_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
+        let resolver = Arc::new(CountingDnsResolver::new([
+            ("allowed.example", vec![allowed_ip]),
+            ("denied.example", vec![allowed_ip]),
+        ]));
+        let policy = resolve_permissions_policy(Some(&permissions_policy_with_network(
+            PatternPermissionScope::Rules(PatternPermissionRuleSet {
+                default: Some(PermissionMode::Deny),
+                rules: vec![
+                    PatternPermissionRule {
+                        mode: PermissionMode::Allow,
+                        operations: vec![String::from("http")],
+                        patterns: vec![String::from("tcp://allowed.example:*")],
+                    },
+                    PatternPermissionRule {
+                        mode: PermissionMode::Deny,
+                        operations: vec![String::from("http")],
+                        patterns: vec![String::from("tcp://198.51.100.77:*")],
+                    },
+                ],
+            }),
+        )));
+        let (kernel, bridge) = test_kernel_and_bridge(vm_id, &policy, Arc::clone(&resolver));
+        let dns = VmDnsConfig::default();
+        let context = udp_policy_context();
+
+        let resolved = resolve_udp_addr(UdpRemoteAddrRequest {
+            bridge: &bridge,
+            kernel: &kernel,
+            vm_id,
+            dns: &dns,
+            host: "allowed.example",
+            port: 5353,
+            family: UdpFamily::Ipv4,
+            context: &context,
+        })
+        .expect("http-allowed UDP hostname should resolve without a separate dns rule");
+        assert_eq!(resolved, SocketAddr::new(allowed_ip, 5353));
+        assert_eq!(resolver.lookup_count(), 1);
+
+        let denied_host_error = resolve_udp_addr(UdpRemoteAddrRequest {
+            bridge: &bridge,
+            kernel: &kernel,
+            vm_id,
+            dns: &dns,
+            host: "denied.example",
+            port: 5353,
+            family: UdpFamily::Ipv4,
+            context: &context,
+        })
+        .expect_err("non-allowlisted UDP hostname must be denied before DNS");
+        assert_eq!(denied_host_error.code(), Some("EACCES"));
+        assert_eq!(
+            resolver.lookup_count(),
+            1,
+            "denied hostname must not trigger DNS resolution"
+        );
+        assert_eq!(
+            resolver.queried_hosts(),
+            vec![String::from("allowed.example")]
+        );
+
+        resolver.set_answer("allowed.example", vec![denied_ip]);
+        let denied_ip_error = resolve_udp_addr(UdpRemoteAddrRequest {
+            bridge: &bridge,
+            kernel: &kernel,
+            vm_id,
+            dns: &dns,
+            host: "allowed.example",
+            port: 5353,
+            family: UdpFamily::Ipv4,
+            context: &context,
+        })
+        .expect_err("post-DNS resolved IP deny rule must still reject allowed hostname");
+        assert_eq!(denied_ip_error.code(), Some("EACCES"));
+        assert_eq!(resolver.lookup_count(), 2);
     }
 }

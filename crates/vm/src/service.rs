@@ -877,7 +877,7 @@ fn parse_legacy_javascript_child_process_spawn_options(
 }
 
 impl<B> SharedBridge<B> {
-    fn new(bridge: B) -> Self {
+    pub(crate) fn new(bridge: B) -> Self {
         Self {
             inner: Arc::new(Mutex::new(bridge)),
             permissions: Arc::new(Mutex::new(BTreeMap::new())),
