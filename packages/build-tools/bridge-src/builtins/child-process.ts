@@ -1648,7 +1648,7 @@ function exec(command, options, callback) {
 				err.stderr = stderr;
 				finishExec(err);
 			} else if (code !== 0 && spawnError == null) {
-				const err = new Error("Command failed: " + command);
+				const err = new Error(`Command failed: ${command}\n${stderr}`);
 				err.code = code;
 				err.killed = false;
 				err.signal = null;
@@ -1766,7 +1766,9 @@ function execSync(command, options) {
 		throw err;
 	}
 	if (result.code !== 0 || result.signal != null) {
-		const err = new Error("Command failed: " + command);
+		const err = new Error(
+			syncCommandFailedMessage(command, result.stderr, opts.stdio),
+		);
 		err.status = result.signal == null ? result.code : null;
 		err.signal = result.signal ?? null;
 		err.stdout = result.stdout;
@@ -1782,6 +1784,14 @@ function normalizeChildProcessStdio(stdio) {
 		: typeof stdio === "string"
 			? [stdio, stdio, stdio]
 			: ["pipe", "pipe", "pipe"];
+}
+// Like Node, the sync variants report stderr only when it is piped and not empty.
+// The async variants always append it, so their message keeps the newline.
+function syncCommandFailedMessage(command, stderr, stdio) {
+	const stderrMode = normalizeChildProcessStdio(stdio)[2] ?? "pipe";
+	return stderrMode === "pipe" && stderr?.length > 0
+		? `Command failed: ${command}\n${stderr}`
+		: `Command failed: ${command}`;
 }
 function childProcessBridgeStdio(stdio) {
 	return normalizeChildProcessStdio(stdio).map((mode) =>
@@ -2250,7 +2260,7 @@ function execFile(file, args, options, callback) {
 		argsArray = args.slice();
 		cb = options;
 	} else {
-		argsArray = Array.isArray(args) ? args : [];
+		argsArray = Array.isArray(args) ? args.slice() : [];
 		opts = options || {};
 		cb = callback;
 	}
@@ -2290,7 +2300,8 @@ function execFile(file, args, options, callback) {
 				err.stderr = stderr;
 				cb(err, stdout, stderr);
 			} else if (code !== 0) {
-				const err = new Error("Command failed: " + file);
+				const command = [file, ...argsArray].join(" ");
+				const err = new Error(`Command failed: ${command}\n${stderr}`);
 				err.code = code;
 				err.stdout = stdout;
 				err.stderr = stderr;
@@ -2339,7 +2350,10 @@ function execFileSync(file, args, options) {
 		throw result.error;
 	}
 	if (result.status !== 0) {
-		const err = new Error("Command failed: " + file);
+		const command = [opts.argv0 || file, ...argsArray].join(" ");
+		const err = new Error(
+			syncCommandFailedMessage(command, result.stderr, opts.stdio),
+		);
 		err.status = result.status ?? void 0;
 		err.stdout = String(result.stdout);
 		err.stderr = String(result.stderr);
