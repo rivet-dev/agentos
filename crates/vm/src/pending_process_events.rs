@@ -370,7 +370,11 @@ impl PendingProcessEvents {
 mod tests {
     use super::*;
 
-    fn envelope(vm_id: &str, process_id: &str, event: ActiveExecutionEvent) -> ProcessEventEnvelope {
+    fn envelope(
+        vm_id: &str,
+        process_id: &str,
+        event: ActiveExecutionEvent,
+    ) -> ProcessEventEnvelope {
         ProcessEventEnvelope {
             connection_id: "conn-1".to_string(),
             session_id: "sess-1".to_string(),
