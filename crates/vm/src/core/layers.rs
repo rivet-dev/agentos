@@ -5,6 +5,7 @@ use agentos_vm_kernel::root_fs::{
     RootFilesystemMode as KernelRootFilesystemMode, RootFilesystemSnapshot,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub const MAX_VM_LAYERS: usize = 256;
 
@@ -33,7 +34,7 @@ impl Default for VmLayerStore {
 #[derive(Debug)]
 enum VmLayer {
     Writable(RootFileSystem),
-    Snapshot(RootFilesystemSnapshot),
+    Snapshot(Arc<RootFilesystemSnapshot>),
     Overlay(VmOverlayLayer),
 }
 
@@ -84,7 +85,7 @@ impl VmLayerStore {
             }
         }
         self.layers
-            .insert(sealed_layer_id.clone(), VmLayer::Snapshot(snapshot));
+            .insert(sealed_layer_id.clone(), VmLayer::Snapshot(Arc::new(snapshot)));
         Ok(sealed_layer_id)
     }
 
@@ -95,7 +96,7 @@ impl VmLayerStore {
         self.ensure_layer_capacity()?;
         let layer_id = self.allocate_layer_id()?;
         self.layers
-            .insert(layer_id.clone(), VmLayer::Snapshot(snapshot));
+            .insert(layer_id.clone(), VmLayer::Snapshot(Arc::new(snapshot)));
         Ok(layer_id)
     }
 
@@ -108,7 +109,7 @@ impl VmLayerStore {
 
     pub fn checkpoint_layer(&mut self, layer_id: &str) -> Result<String, SidecarCoreError> {
         self.ensure_layer_slots(1)?;
-        let snapshot = materialize_vm_layer_snapshot(self, layer_id)?;
+        let snapshot = materialize_vm_layer_snapshot_arc(self, layer_id)?;
         let checkpoint_id = self.allocate_layer_id()?;
         self.layers
             .insert(checkpoint_id.clone(), VmLayer::Snapshot(snapshot));
@@ -121,7 +122,7 @@ impl VmLayerStore {
         mode: KernelRootFilesystemMode,
     ) -> Result<VmLayerFork, SidecarCoreError> {
         self.ensure_layer_slots(5)?;
-        let snapshot = materialize_vm_layer_snapshot(self, layer_id)?;
+        let snapshot = materialize_vm_layer_snapshot_arc(self, layer_id)?;
         let parent_fs = new_writable_layer()?;
         let branch_fs = new_writable_layer()?;
 
@@ -190,6 +191,39 @@ impl VmLayerStore {
             }),
         );
         Ok(restored_id)
+    }
+
+    pub fn layer_ref_count(&self, layer_id: &str) -> usize {
+        self.layers
+            .values()
+            .filter_map(|layer| match layer {
+                VmLayer::Overlay(overlay) => Some(overlay),
+                VmLayer::Writable(_) | VmLayer::Snapshot(_) => None,
+            })
+            .map(|overlay| {
+                let upper = usize::from(overlay.upper_layer_id.as_deref() == Some(layer_id));
+                let lowers = overlay
+                    .lower_layer_ids
+                    .iter()
+                    .filter(|id| id.as_str() == layer_id)
+                    .count();
+                upper + lowers
+            })
+            .sum()
+    }
+
+    pub fn release_layer(&mut self, layer_id: &str) -> Result<(), SidecarCoreError> {
+        if !self.layers.contains_key(layer_id) {
+            return Err(SidecarCoreError::new(format!("unknown layer: {layer_id}")));
+        }
+        let refs = self.layer_ref_count(layer_id);
+        if refs > 0 {
+            return Err(SidecarCoreError::new(format!(
+                "layer {layer_id} is still referenced by {refs} overlay layer(s)"
+            )));
+        }
+        self.layers.remove(layer_id);
+        Ok(())
     }
 
     pub fn create_overlay_layer(
@@ -263,6 +297,14 @@ fn materialize_vm_layer_snapshot(
     layers: &mut VmLayerStore,
     layer_id: &str,
 ) -> Result<RootFilesystemSnapshot, SidecarCoreError> {
+    let snapshot = materialize_vm_layer_snapshot_arc(layers, layer_id)?;
+    Ok(Arc::try_unwrap(snapshot).unwrap_or_else(|shared| (*shared).clone()))
+}
+
+fn materialize_vm_layer_snapshot_arc(
+    layers: &mut VmLayerStore,
+    layer_id: &str,
+) -> Result<Arc<RootFilesystemSnapshot>, SidecarCoreError> {
     materialize_vm_layer_snapshot_inner(layers, layer_id, &mut BTreeSet::new())
 }
 
@@ -270,7 +312,7 @@ fn materialize_vm_layer_snapshot_inner(
     layers: &mut VmLayerStore,
     layer_id: &str,
     active: &mut BTreeSet<String>,
-) -> Result<RootFilesystemSnapshot, SidecarCoreError> {
+) -> Result<Arc<RootFilesystemSnapshot>, SidecarCoreError> {
     if !active.insert(layer_id.to_owned()) {
         return Err(SidecarCoreError::new(format!(
             "layer graph cycle detected at {layer_id}"
@@ -278,19 +320,22 @@ fn materialize_vm_layer_snapshot_inner(
     }
 
     let result = if let Some(VmLayer::Snapshot(snapshot)) = layers.layers.get(layer_id) {
-        Ok(snapshot.clone())
+        Ok(Arc::clone(snapshot))
     } else if let Some(VmLayer::Overlay(overlay)) = layers.layers.get(layer_id) {
         let overlay = overlay.clone();
         let lowers = overlay
             .lower_layer_ids
             .iter()
-            .map(|lower_id| materialize_vm_layer_snapshot_inner(layers, lower_id, active))
+            .map(|lower_id| {
+                materialize_vm_layer_snapshot_inner(layers, lower_id, active)
+                    .map(|shared| (*shared).clone())
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let bootstrap_entries = match overlay.upper_layer_id.as_deref() {
-            Some(upper_layer_id) => dedupe_overlay_bootstrap_entries(
-                &lowers,
-                materialize_vm_layer_snapshot_inner(layers, upper_layer_id, active)?.entries,
-            ),
+            Some(upper_layer_id) => {
+                let upper = materialize_vm_layer_snapshot_inner(layers, upper_layer_id, active)?;
+                dedupe_overlay_bootstrap_entries(&lowers, upper.entries.clone())
+            }
             None => Vec::new(),
         };
         let mut root = RootFileSystem::from_descriptor(KernelRootFilesystemDescriptor {
@@ -301,10 +346,12 @@ fn materialize_vm_layer_snapshot_inner(
         })
         .map_err(|error| SidecarCoreError::new(format!("materialize overlay layer: {error}")))?;
         root.snapshot()
+            .map(Arc::new)
             .map_err(|error| SidecarCoreError::new(format!("snapshot overlay layer: {error}")))
     } else if let Some(VmLayer::Writable(filesystem)) = layers.layers.get_mut(layer_id) {
         filesystem
             .snapshot()
+            .map(Arc::new)
             .map_err(|error| SidecarCoreError::new(format!("snapshot writable layer: {error}")))
     } else {
         Err(SidecarCoreError::new(format!("unknown layer: {layer_id}")))
@@ -452,5 +499,36 @@ mod tests {
             .expect_err("fork should require 5 free layer slots");
         assert!(error.to_string().contains("VM layer limit exceeded"));
         assert_eq!(layers.layer_count(), before);
+    }
+
+    #[test]
+    fn checkpoint_shares_arc_allocation_and_release_respects_overlay_refs() {
+        let mut layers = VmLayerStore::default();
+        let base = layers
+            .import_snapshot(RootFilesystemSnapshot {
+                entries: vec![FilesystemEntry::file("/blob.bin", vec![7u8; 64])],
+            })
+            .expect("import base");
+        let checkpoint = layers.checkpoint_layer(&base).expect("checkpoint base");
+
+        let (Some(VmLayer::Snapshot(base_arc)), Some(VmLayer::Snapshot(cp_arc))) = (
+            layers.layers.get(&base),
+            layers.layers.get(&checkpoint),
+        ) else {
+            panic!("expected snapshot layers");
+        };
+        assert!(Arc::ptr_eq(base_arc, cp_arc));
+
+        let restored = layers
+            .restore_layer(&checkpoint, KernelRootFilesystemMode::Ephemeral)
+            .expect("restore checkpoint");
+        assert_eq!(layers.layer_ref_count(&checkpoint), 1);
+        assert!(layers.release_layer(&checkpoint).is_err());
+
+        layers.release_layer(&restored).expect("release overlay");
+        assert_eq!(layers.layer_ref_count(&checkpoint), 0);
+        layers
+            .release_layer(&checkpoint)
+            .expect("release unreferenced checkpoint");
     }
 }
