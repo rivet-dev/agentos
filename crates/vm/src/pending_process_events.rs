@@ -1,17 +1,23 @@
 //! The sidecar's shared queue of public process events waiting for the host.
 //!
-//! Every VM on the sidecar shares this queue's bounds, but each VM has its own
-//! FIFO. The host drain takes VMs round-robin, so a quiet VM never waits
-//! behind another VM's backlog, and per-VM scans (an exit's trailing output)
-//! touch only that VM's events. A producer the queue cannot take now is
-//! paused (its guest blocks like a writer on a full pipe); the next consumer
-//! release of queue capacity wakes the process-event pump once.
+//! Every VM on the sidecar shares this queue's bounds, each VM has its own
+//! FIFO, and each guest process inside a VM is capped by
+//! `MAX_PENDING_PROCESS_EVENTS_PER_PROCESS`. The host drain takes VMs
+//! round-robin, so a quiet VM never waits behind another VM's backlog, and
+//! per-VM scans (an exit's trailing output) touch only that VM's events. A
+//! producer the queue cannot take now is paused (its guest blocks like a
+//! writer on a full pipe); the next consumer release of queue capacity wakes
+//! the process-event pump once.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::state::{ActiveExecutionEvent, ProcessEventEnvelope};
+
+/// Maximum queued public process events retained per guest process before
+/// older events for that same process are evicted.
+pub(crate) const MAX_PENDING_PROCESS_EVENTS_PER_PROCESS: usize = 4_096;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VmPendingProcessEvents {
@@ -23,6 +29,7 @@ pub(crate) struct VmPendingProcessEvents {
 struct VmQueue {
     events: VecDeque<ProcessEventEnvelope>,
     counts: VmPendingProcessEvents,
+    process_events: HashMap<String, usize>,
 }
 
 #[derive(Debug)]
@@ -97,6 +104,15 @@ impl PendingProcessEvents {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
+    pub(crate) fn process_len(&self, vm_id: &str, process_id: &str) -> usize {
+        self.vms
+            .get(vm_id)
+            .and_then(|queue| queue.process_events.get(process_id))
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// All queued events, VM by VM in drain order.
     #[cfg(test)]
     pub(crate) fn iter(&self) -> impl Iterator<Item = &ProcessEventEnvelope> {
@@ -146,9 +162,11 @@ impl PendingProcessEvents {
         if output {
             self.output_events += 1;
         }
-        let counts = &mut self.queue_for(envelope).counts;
-        counts.events += 1;
-        counts.bytes = counts.bytes.saturating_add(bytes);
+        let process_id = envelope.process_id.clone();
+        let queue = self.queue_for(envelope);
+        queue.counts.events += 1;
+        queue.counts.bytes = queue.counts.bytes.saturating_add(bytes);
+        *queue.process_events.entry(process_id).or_insert(0) += 1;
     }
 
     /// Updates totals for an envelope already taken out of its VM queue.
@@ -170,6 +188,12 @@ impl PendingProcessEvents {
         };
         queue.counts.events -= 1;
         queue.counts.bytes = queue.counts.bytes.saturating_sub(bytes);
+        if let Some(count) = queue.process_events.get_mut(&envelope.process_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                queue.process_events.remove(&envelope.process_id);
+            }
+        }
     }
 
     /// Drops a VM from the drain order once its queue is empty.
@@ -186,19 +210,63 @@ impl PendingProcessEvents {
         }
     }
 
+    /// Evicts the oldest queued event(s) for `process_id` within `vm_id` until
+    /// inserting one more stays within `MAX_PENDING_PROCESS_EVENTS_PER_PROCESS`.
+    /// Prefers evicting non-terminal events before an `Exited` event.
+    fn evict_process_overflow(&mut self, vm_id: &str, process_id: &str) -> Option<usize> {
+        let mut last_evicted = None;
+        loop {
+            let count = self
+                .vms
+                .get(vm_id)
+                .and_then(|queue| queue.process_events.get(process_id))
+                .copied()
+                .unwrap_or(0);
+            if count < MAX_PENDING_PROCESS_EVENTS_PER_PROCESS {
+                return last_evicted;
+            }
+            let evict_index = self.vms.get(vm_id).and_then(|queue| {
+                queue
+                    .events
+                    .iter()
+                    .position(|queued| {
+                        queued.process_id == process_id
+                            && !matches!(&queued.event, ActiveExecutionEvent::Exited(_))
+                    })
+                    .or_else(|| {
+                        queue
+                            .events
+                            .iter()
+                            .position(|queued| queued.process_id == process_id)
+                    })
+            })?;
+            let removed = self.vms.get_mut(vm_id)?.events.remove(evict_index)?;
+            self.account_removed(&removed);
+            last_evicted = Some(evict_index);
+        }
+    }
+
     pub(crate) fn push_back(&mut self, envelope: ProcessEventEnvelope) {
+        self.evict_process_overflow(&envelope.vm_id, &envelope.process_id);
         self.account_add(&envelope);
         self.queue_for(&envelope).events.push_back(envelope);
     }
 
     pub(crate) fn push_front(&mut self, envelope: ProcessEventEnvelope) {
+        self.evict_process_overflow(&envelope.vm_id, &envelope.process_id);
         self.account_add(&envelope);
         self.queue_for(&envelope).events.push_front(envelope);
     }
 
     pub(crate) fn vm_insert(&mut self, index: usize, envelope: ProcessEventEnvelope) {
+        let adjusted = match self.evict_process_overflow(&envelope.vm_id, &envelope.process_id) {
+            Some(evicted) if evicted < index => index.saturating_sub(1),
+            _ => index,
+        };
         self.account_add(&envelope);
-        self.queue_for(&envelope).events.insert(index, envelope);
+        let queue = self.queue_for(&envelope);
+        let target = adjusted.min(queue.events.len());
+        queue.events.insert(target, envelope);
     }
 
     pub(crate) fn vm_remove(&mut self, vm_id: &str, index: usize) -> Option<ProcessEventEnvelope> {
@@ -267,6 +335,13 @@ impl PendingProcessEvents {
         taken
     }
 
+    /// Drops all remaining queued events for a finished or killed process so
+    /// it retains zero queued events.
+    #[allow(dead_code)]
+    pub(crate) fn clear_process(&mut self, vm_id: &str, process_id: &str) {
+        let _ = self.take_process_events(vm_id, process_id, |_| true);
+    }
+
     /// Removes matching envelopes from one VM, retaining the order of the rest.
     pub(crate) fn retain_vm(
         &mut self,
@@ -288,5 +363,61 @@ impl PendingProcessEvents {
     #[allow(dead_code)]
     pub(crate) fn clear(&mut self) {
         while self.take_next(|_| true).is_some() {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn envelope(vm_id: &str, process_id: &str, event: ActiveExecutionEvent) -> ProcessEventEnvelope {
+        ProcessEventEnvelope {
+            connection_id: "conn-1".to_string(),
+            session_id: "sess-1".to_string(),
+            vm_id: vm_id.to_string(),
+            child_path: Vec::new(),
+            process_id: process_id.to_string(),
+            event,
+        }
+    }
+
+    #[test]
+    fn bounds_per_process_queue_and_isolates_sibling_vm() {
+        let mut queue = PendingProcessEvents::new(Arc::new(tokio::sync::Notify::new()));
+
+        for line in 0..200_000usize {
+            let payload = format!("line-{line}\n").into_bytes();
+            queue.push_back(envelope(
+                "vm-noisy",
+                "proc-noisy",
+                ActiveExecutionEvent::Stdout(payload),
+            ));
+        }
+
+        assert_eq!(queue.len(), MAX_PENDING_PROCESS_EVENTS_PER_PROCESS);
+        assert_eq!(
+            queue.process_len("vm-noisy", "proc-noisy"),
+            MAX_PENDING_PROCESS_EVENTS_PER_PROCESS
+        );
+        assert_eq!(
+            queue.vm("vm-noisy").events,
+            MAX_PENDING_PROCESS_EVENTS_PER_PROCESS
+        );
+
+        queue.push_back(envelope(
+            "vm-quiet",
+            "proc-quiet",
+            ActiveExecutionEvent::Stdout(b"ok\n".to_vec()),
+        ));
+        let quiet = queue
+            .take_from_vm("vm-quiet", |_| true)
+            .expect("sibling VM event should drain immediately");
+        assert_eq!(quiet.process_id, "proc-quiet");
+        assert_eq!(queue.process_len("vm-quiet", "proc-quiet"), 0);
+
+        queue.clear_process("vm-noisy", "proc-noisy");
+        assert_eq!(queue.process_len("vm-noisy", "proc-noisy"), 0);
+        assert!(queue.is_empty());
+        assert_eq!(queue.bytes(), 0);
     }
 }
