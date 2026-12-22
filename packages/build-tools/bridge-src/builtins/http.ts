@@ -212,10 +212,16 @@ var ClientRequest = class {
 	method;
 	reusedSocket = false;
 	timeoutCb;
-	constructor(options, callback) {
+	constructor(...args) {
+		const { options, callback } = parseClientRequestArgs(args);
+		const protocol = resolveRequestProtocol(options);
 		const normalizedMethod = validateRequestMethod(options.method);
+		// Agents read the resolved host and port from these options.
 		this._options = {
 			...options,
+			protocol,
+			host: options.hostname || options.host || "localhost",
+			port: options.port || (protocol === "https:" ? 443 : 80),
 			method: normalizedMethod,
 			path: validateRequestPath(options.path),
 		};
@@ -225,6 +231,17 @@ var ClientRequest = class {
 		if (!this._headers.host) {
 			this._setHeaderValue("Host", buildHostHeader(this._options));
 		}
+		// Node leaves a header list as the caller wrote it.
+		if (
+			this._options.auth &&
+			!this._headers.authorization &&
+			!Array.isArray(options.headers)
+		) {
+			this._setHeaderValue(
+				"Authorization",
+				`Basic ${Buffer.from(this._options.auth).toString("base64")}`,
+			);
+		}
 		this.path = String(this._options.path || "/");
 		this.method = String(this._options.method || "GET").toUpperCase();
 		const agentOpt = this._options.agent;
@@ -232,7 +249,10 @@ var ClientRequest = class {
 			this._agent = null;
 		} else if (agentOpt instanceof Agent) {
 			this._agent = agentOpt;
-		} else if (this._options._agentOSDefaultAgent instanceof Agent) {
+		} else if (
+			agentOpt === void 0 &&
+			this._options._agentOSDefaultAgent instanceof Agent
+		) {
 			this._agent = this._options._agentOSDefaultAgent;
 		} else {
 			this._agent = null;
@@ -680,11 +700,7 @@ var ClientRequest = class {
 	}
 	_buildUrl() {
 		const opts = this._options;
-		const protocol = opts.protocol || (opts.port === 443 ? "https:" : "http:");
-		const host = opts.hostname || opts.host || "localhost";
-		const port = opts.port ? ":" + opts.port : "";
-		const path = opts.path || "/";
-		return protocol + "//" + host + port + path;
+		return opts.protocol + "//" + buildHostHeader(opts) + (opts.path || "/");
 	}
 	on(event, listener) {
 		if (!this._listeners[event]) this._listeners[event] = [];
@@ -1490,6 +1506,8 @@ var Agent = class _Agent {
 	_listeners = {};
 	constructor(options) {
 		this.options = { ...options };
+		this.defaultPort = 80;
+		this.protocol = "http:";
 		this._validateSocketCountOption("maxSockets", options?.maxSockets);
 		this._validateSocketCountOption("maxFreeSockets", options?.maxFreeSockets);
 		this._validateSocketCountOption(
@@ -1817,6 +1835,14 @@ var Agent = class _Agent {
 	}
 };
 
+class HttpsAgent extends Agent {
+	constructor(options) {
+		super(options);
+		this.defaultPort = 443;
+		this.protocol = "https:";
+	}
+}
+
 function debugBridgeNetwork(...args) {
 	if (process.env.AGENTOS_DEBUG_HTTP_BRIDGE === "1") {
 		console.error("[agentos bridge network]", ...args);
@@ -2060,11 +2086,78 @@ function validateRequestPath(path) {
 	return resolvedPath;
 }
 
+// Node's isURL: the global and node:url URL classes differ, so instanceof
+// misses one of them. Legacy url.parse() objects carry auth and path.
+function isUrlObject(value) {
+	return Boolean(
+		value?.href &&
+			value.protocol &&
+			value.auth === void 0 &&
+			value.path === void 0,
+	);
+}
+
+function urlToHttpOptions(url) {
+	const { hostname, pathname, port, username, password, search } = url;
+	const options: Record<string, unknown> = {
+		...url,
+		protocol: url.protocol,
+		hostname: hostname?.startsWith("[") ? hostname.slice(1, -1) : hostname,
+		hash: url.hash,
+		search,
+		pathname,
+		path: `${pathname || ""}${search || ""}`,
+		href: url.href,
+	};
+	if (port !== "") {
+		options.port = Number(port);
+	}
+	if (username || password) {
+		options.auth = `${decodeURIComponent(username)}:${decodeURIComponent(password)}`;
+	}
+	return options;
+}
+
+// Accepts (url[, options][, callback]) and (options[, callback]).
+function parseClientRequestArgs(args) {
+	const [input, ...rest] = args;
+	const url = typeof input === "string" ? new URL(input) : input;
+	const urlOptions = isUrlObject(url) ? urlToHttpOptions(url) : null;
+	const [options, callback] = urlOptions ? rest : args;
+	return typeof options === "function"
+		? { options: { ...urlOptions }, callback: options }
+		: { options: { ...urlOptions, ...options }, callback };
+}
+
+function resolveRequestProtocol(options) {
+	const { agent, _agentOSDefaultAgent: defaultAgent } = options;
+	const defaultProtocol = defaultAgent?.protocol ?? "http:";
+	const protocol = options.protocol || defaultProtocol;
+	// agent-base computes an inherited `protocol` from Node's own stack frames,
+	// which the guest does not have, so only an agent's own value counts.
+	const expected =
+		agent && Object.hasOwn(agent, "protocol") && agent.protocol
+			? agent.protocol
+			: defaultProtocol;
+	if (protocol !== expected) {
+		throw createTypeErrorWithCode(
+			`Protocol "${protocol}" not supported. Expected "${expected}"`,
+			"ERR_INVALID_PROTOCOL",
+		);
+	}
+	return protocol;
+}
+
+function requestUrlHost(options) {
+	const host = String(options?.hostname || options?.host || "localhost");
+	const isBareIpv6 = !host.startsWith("[") && host.split(":").length > 2;
+	return isBareIpv6 ? `[${host}]` : host;
+}
+
 function buildHostHeader(options) {
-	const host = String(options.hostname || options.host || "localhost");
-	const defaultPort =
-		options.protocol === "https:" || Number(options.port) === 443 ? 443 : 80;
-	const port = options.port != null ? Number(options.port) : defaultPort;
+	const host = requestUrlHost(options);
+	const defaultPort = options.protocol === "https:" ? 443 : 80;
+	const port = Number(options.port) || defaultPort;
 	return port === defaultPort ? host : `${host}:${port}`;
 }
 
@@ -2184,10 +2277,9 @@ function waitForSocketReadyForProtocol(socket, protocol) {
 
 function buildUndiciOrigin(options) {
 	const protocol = options?.protocol === "https:" ? "https:" : "http:";
-	const hostname = String(options?.hostname || options?.host || "localhost");
 	const defaultPort = protocol === "https:" ? 443 : 80;
 	const port = Number(options?.port) || defaultPort;
-	const originUrl = new URL(`${protocol}//${hostname}`);
+	const originUrl = new URL(`${protocol}//${requestUrlHost(options)}`);
 	if (port !== defaultPort) {
 		originUrl.port = String(port);
 	}
@@ -5837,7 +5929,8 @@ Object.setPrototypeOf(
 
 function createHttpModule(protocol) {
 	const defaultProtocol = protocol === "https" ? "https:" : "http:";
-	const moduleAgent = new Agent({
+	const ModuleAgent = protocol === "https" ? HttpsAgent : Agent;
+	const moduleAgent = new ModuleAgent({
 		keepAlive: false,
 		createConnection(options, cb) {
 			return createHttpRequestSocket(
@@ -5846,102 +5939,17 @@ function createHttpModule(protocol) {
 			);
 		},
 	});
-	function ensureProtocol(opts) {
-		if (!opts.protocol) return { ...opts, protocol: defaultProtocol };
-		return opts;
-	}
-	function withModuleDefaultAgent(opts) {
-		if (opts.agent !== void 0) {
-			return opts;
-		}
-		return {
-			...opts,
-			_agentOSDefaultAgent: moduleAgent,
-		};
+	function request(...args) {
+		const { options, callback } = parseClientRequestArgs(args);
+		return new ClientRequest(
+			{ ...options, _agentOSDefaultAgent: moduleAgent },
+			callback,
+		);
 	}
 	return {
-		request(options, optionsOrCallback, maybeCallback) {
-			let opts: Record<string, unknown>;
-			const callback =
-				typeof optionsOrCallback === "function"
-					? optionsOrCallback
-					: maybeCallback;
-			if (typeof options === "string") {
-				const url = new URL(options);
-				opts = {
-					protocol: url.protocol,
-					hostname: url.hostname,
-					port: url.port,
-					path: url.pathname + url.search,
-					...(typeof optionsOrCallback === "object" && optionsOrCallback
-						? optionsOrCallback
-						: {}),
-				};
-			} else if (options instanceof URL) {
-				opts = {
-					protocol: options.protocol,
-					hostname: options.hostname,
-					port: options.port,
-					path: options.pathname + options.search,
-					...(typeof optionsOrCallback === "object" && optionsOrCallback
-						? optionsOrCallback
-						: {}),
-				};
-			} else {
-				opts = {
-					...options,
-					...(typeof optionsOrCallback === "object" && optionsOrCallback
-						? optionsOrCallback
-						: {}),
-				};
-			}
-			return new ClientRequest(
-				withModuleDefaultAgent(ensureProtocol(opts)),
-				callback,
-			);
-		},
-		get(options, optionsOrCallback, maybeCallback) {
-			let opts: Record<string, unknown>;
-			const callback =
-				typeof optionsOrCallback === "function"
-					? optionsOrCallback
-					: maybeCallback;
-			if (typeof options === "string") {
-				const url = new URL(options);
-				opts = {
-					protocol: url.protocol,
-					hostname: url.hostname,
-					port: url.port,
-					path: url.pathname + url.search,
-					method: "GET",
-					...(typeof optionsOrCallback === "object" && optionsOrCallback
-						? optionsOrCallback
-						: {}),
-				};
-			} else if (options instanceof URL) {
-				opts = {
-					protocol: options.protocol,
-					hostname: options.hostname,
-					port: options.port,
-					path: options.pathname + options.search,
-					method: "GET",
-					...(typeof optionsOrCallback === "object" && optionsOrCallback
-						? optionsOrCallback
-						: {}),
-				};
-			} else {
-				opts = {
-					...options,
-					...(typeof optionsOrCallback === "object" && optionsOrCallback
-						? optionsOrCallback
-						: {}),
-					method: "GET",
-				};
-			}
-			const req = new ClientRequest(
-				withModuleDefaultAgent(ensureProtocol(opts)),
-				callback,
-			);
+		request,
+		get(...args) {
+			const req = request(...args);
 			req.end();
 			return req;
 		},
@@ -5958,7 +5966,7 @@ function createHttpModule(protocol) {
 				serverOptions,
 			);
 		},
-		Agent,
+		Agent: ModuleAgent,
 		globalAgent: moduleAgent,
 		Server: ServerCallable,
 		ServerResponse: ServerResponseCallable,
