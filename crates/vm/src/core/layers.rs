@@ -8,6 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_VM_LAYERS: usize = 256;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmLayerFork {
+    pub checkpoint_layer_id: String,
+    pub parent_layer_id: String,
+    pub branch_layer_id: String,
+}
+
 #[derive(Debug)]
 pub struct VmLayerStore {
     next_layer_id: u64,
@@ -99,6 +106,92 @@ impl VmLayerStore {
         materialize_vm_layer_snapshot(self, layer_id)
     }
 
+    pub fn checkpoint_layer(&mut self, layer_id: &str) -> Result<String, SidecarCoreError> {
+        self.ensure_layer_slots(1)?;
+        let snapshot = materialize_vm_layer_snapshot(self, layer_id)?;
+        let checkpoint_id = self.allocate_layer_id()?;
+        self.layers
+            .insert(checkpoint_id.clone(), VmLayer::Snapshot(snapshot));
+        Ok(checkpoint_id)
+    }
+
+    pub fn fork_layer(
+        &mut self,
+        layer_id: &str,
+        mode: KernelRootFilesystemMode,
+    ) -> Result<VmLayerFork, SidecarCoreError> {
+        self.ensure_layer_slots(5)?;
+        let snapshot = materialize_vm_layer_snapshot(self, layer_id)?;
+        let parent_fs = new_writable_layer()?;
+        let branch_fs = new_writable_layer()?;
+
+        let checkpoint_layer_id = self.allocate_layer_id()?;
+        let parent_upper_id = self.allocate_layer_id()?;
+        let branch_upper_id = self.allocate_layer_id()?;
+        let parent_layer_id = self.allocate_layer_id()?;
+        let branch_layer_id = self.allocate_layer_id()?;
+
+        self.layers
+            .insert(checkpoint_layer_id.clone(), VmLayer::Snapshot(snapshot));
+        self.layers
+            .insert(parent_upper_id.clone(), VmLayer::Writable(parent_fs));
+        self.layers
+            .insert(branch_upper_id.clone(), VmLayer::Writable(branch_fs));
+        self.layers.insert(
+            parent_layer_id.clone(),
+            VmLayer::Overlay(VmOverlayLayer {
+                mode,
+                upper_layer_id: Some(parent_upper_id),
+                lower_layer_ids: vec![checkpoint_layer_id.clone()],
+            }),
+        );
+        self.layers.insert(
+            branch_layer_id.clone(),
+            VmLayer::Overlay(VmOverlayLayer {
+                mode,
+                upper_layer_id: Some(branch_upper_id),
+                lower_layer_ids: vec![checkpoint_layer_id.clone()],
+            }),
+        );
+
+        Ok(VmLayerFork {
+            checkpoint_layer_id,
+            parent_layer_id,
+            branch_layer_id,
+        })
+    }
+
+    pub fn restore_layer(
+        &mut self,
+        checkpoint_layer_id: &str,
+        mode: KernelRootFilesystemMode,
+    ) -> Result<String, SidecarCoreError> {
+        if !matches!(
+            self.layers.get(checkpoint_layer_id),
+            Some(VmLayer::Snapshot(_))
+        ) {
+            return Err(SidecarCoreError::new(format!(
+                "layer {checkpoint_layer_id} is not a checkpoint snapshot"
+            )));
+        }
+        self.ensure_layer_slots(2)?;
+        let upper_fs = new_writable_layer()?;
+        let upper_id = self.allocate_layer_id()?;
+        let restored_id = self.allocate_layer_id()?;
+
+        self.layers
+            .insert(upper_id.clone(), VmLayer::Writable(upper_fs));
+        self.layers.insert(
+            restored_id.clone(),
+            VmLayer::Overlay(VmOverlayLayer {
+                mode,
+                upper_layer_id: Some(upper_id),
+                lower_layer_ids: vec![checkpoint_layer_id.to_owned()],
+            }),
+        );
+        Ok(restored_id)
+    }
+
     pub fn create_overlay_layer(
         &mut self,
         mode: KernelRootFilesystemMode,
@@ -134,7 +227,11 @@ impl VmLayerStore {
     }
 
     fn ensure_layer_capacity(&self) -> Result<(), SidecarCoreError> {
-        if self.layers.len() >= MAX_VM_LAYERS {
+        self.ensure_layer_slots(1)
+    }
+
+    fn ensure_layer_slots(&self, required: usize) -> Result<(), SidecarCoreError> {
+        if self.layers.len().saturating_add(required) > MAX_VM_LAYERS {
             return Err(SidecarCoreError::new(format!(
                 "VM layer limit exceeded: limit is {MAX_VM_LAYERS}"
             )));
@@ -289,5 +386,71 @@ mod tests {
             .seal_layer(&layer)
             .expect_err("snapshot layer should not seal");
         assert!(error.to_string().contains("is not writable"));
+    }
+
+    #[test]
+    fn fork_and_restore_isolate_branches_from_checkpoint() {
+        let mut layers = VmLayerStore::default();
+        let base = layers
+            .import_snapshot(RootFilesystemSnapshot {
+                entries: vec![FilesystemEntry::file("/shared.txt", b"base".to_vec())],
+            })
+            .expect("import base");
+
+        let fork = layers
+            .fork_layer(&base, KernelRootFilesystemMode::Ephemeral)
+            .expect("fork layer");
+        let parent_snap = layers
+            .export_snapshot(&fork.parent_layer_id)
+            .expect("export parent");
+        let branch_snap = layers
+            .export_snapshot(&fork.branch_layer_id)
+            .expect("export branch");
+        assert!(parent_snap
+            .entries
+            .iter()
+            .any(|entry| entry.path == "/shared.txt"));
+        assert!(branch_snap
+            .entries
+            .iter()
+            .any(|entry| entry.path == "/shared.txt"));
+
+        let restored = layers
+            .restore_layer(
+                &fork.checkpoint_layer_id,
+                KernelRootFilesystemMode::Ephemeral,
+            )
+            .expect("restore layer");
+        let restored_snap = layers
+            .export_snapshot(&restored)
+            .expect("export restored layer");
+        assert!(restored_snap
+            .entries
+            .iter()
+            .any(|entry| entry.path == "/shared.txt"));
+
+        let reject = layers
+            .restore_layer(&restored, KernelRootFilesystemMode::Ephemeral)
+            .expect_err("overlay layer should not restore directly");
+        assert!(reject.to_string().contains("is not a checkpoint snapshot"));
+    }
+
+    #[test]
+    fn fork_rejects_atomically_when_layer_capacity_is_insufficient() {
+        let mut layers = VmLayerStore::default();
+        let mut last = String::new();
+        for _ in 0..(MAX_VM_LAYERS - 2) {
+            last = layers
+                .import_snapshot(RootFilesystemSnapshot {
+                    entries: Vec::new(),
+                })
+                .expect("fill layer store");
+        }
+        let before = layers.layer_count();
+        let error = layers
+            .fork_layer(&last, KernelRootFilesystemMode::Ephemeral)
+            .expect_err("fork should require 5 free layer slots");
+        assert!(error.to_string().contains("VM layer limit exceeded"));
+        assert_eq!(layers.layer_count(), before);
     }
 }
