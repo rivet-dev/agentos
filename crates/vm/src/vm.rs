@@ -47,7 +47,7 @@ use crate::core::{
     root_filesystem_bootstrapped_response, root_filesystem_protocol_descriptor_from_config,
     root_filesystem_snapshot_response, snapshot_exported_response, snapshot_imported_response,
     vm_configured_response, vm_created_response, vm_disposed_response,
-    vm_lifecycle_event as shared_vm_lifecycle_event, VmLayerStore,
+    vm_lifecycle_event as shared_vm_lifecycle_event, VmLayerFork, VmLayerStore,
 };
 use agentos_driver_tokio::accounting::{ResourceClass, ResourceLedger, ResourceLimit};
 use agentos_driver_tokio::capability::CapabilityRegistry;
@@ -4767,6 +4767,64 @@ pub(crate) async fn create_overlay_owned(
     Ok(DispatchResult {
         response: overlay_created_response(&input.request, layer_id),
         events: Vec::new(),
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) async fn checkpoint_layer_owned(
+    input: OwnedVmLifecycleRequest,
+    layer_id: &str,
+) -> Result<DispatchResult, VmError> {
+    let checkpoint_id = input.vm.try_command("checkpoint VM layer", |vm| {
+        vm.layers
+            .checkpoint_layer(layer_id)
+            .map_err(sidecar_core_error)
+    })?;
+    Ok(DispatchResult {
+        response: layer_sealed_response(&input.request, checkpoint_id),
+        events: Vec::new(),
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) async fn fork_layer_owned(
+    input: OwnedVmLifecycleRequest,
+    layer_id: &str,
+    mode: RootFilesystemMode,
+) -> Result<VmLayerFork, VmError> {
+    input.vm.try_command("fork VM layer", |vm| {
+        vm.layers
+            .fork_layer(layer_id, protocol_root_filesystem_mode(mode))
+            .map_err(sidecar_core_error)
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) async fn restore_layer_owned(
+    input: OwnedVmLifecycleRequest,
+    checkpoint_layer_id: &str,
+    mode: RootFilesystemMode,
+) -> Result<DispatchResult, VmError> {
+    let restored_id = input.vm.try_command("restore VM layer", |vm| {
+        vm.layers
+            .restore_layer(checkpoint_layer_id, protocol_root_filesystem_mode(mode))
+            .map_err(sidecar_core_error)
+    })?;
+    Ok(DispatchResult {
+        response: overlay_created_response(&input.request, restored_id),
+        events: Vec::new(),
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) async fn release_layer_owned(
+    input: OwnedVmLifecycleRequest,
+    layer_id: &str,
+) -> Result<(), VmError> {
+    input.vm.try_command("release VM layer", |vm| {
+        vm.layers
+            .release_layer(layer_id)
+            .map_err(sidecar_core_error)
     })
 }
 
