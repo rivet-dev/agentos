@@ -1,4 +1,5 @@
 import type { Readable, Writable } from "node:stream";
+import { errorSidecarResponsePayload } from "./callbacks.js";
 import {
 	type LiveSidecarEventSelector,
 	normalizeSidecarEventMatcher,
@@ -31,6 +32,7 @@ import {
 } from "./protocol-frames.js";
 import type { LiveRequestPayload } from "./request-payloads.js";
 import {
+	SidecarFrameTooLarge,
 	SidecarRejectedError,
 	SidecarSilenceTimeout,
 } from "./sidecar-errors.js";
@@ -516,6 +518,28 @@ export class SidecarProtocolClient {
 		} catch (error) {
 			const normalized =
 				error instanceof Error ? error : new Error(String(error));
+			if (normalized instanceof SidecarFrameTooLarge) {
+				try {
+					await this.writeFrame(
+						this.hostFrameFactory.createSidecarResponseFrame({
+							request,
+							payload: errorSidecarResponsePayload(
+								request.payload,
+								new Error(
+									`host function result exceeds the maximum sidecar frame size (${normalized.maxFrameBytes} bytes)`,
+								),
+							),
+						}),
+					);
+				} catch (replyError) {
+					const replyNormalized =
+						replyError instanceof Error
+							? replyError
+							: new Error(String(replyError));
+					this.failPermanently(replyNormalized);
+				}
+				return;
+			}
 			this.failPermanently(normalized);
 		}
 	}
