@@ -36,6 +36,7 @@ import {
 	fromGeneratedResponsePayload,
 	type LiveResponsePayload,
 } from "./response-payloads.js";
+import { sanitizeBareProtocolStrings } from "./well-formed-utf8.js";
 
 export interface LiveRequestFrame {
 	frame_type: "request";
@@ -214,7 +215,10 @@ export function toGeneratedProtocolFrame(
 }
 
 export function encodeBareProtocolFrame(frame: LiveProtocolFrame): Uint8Array {
-	return protocol.encodeProtocolFrame(toGeneratedProtocolFrame(frame));
+	const generated = sanitizeBareProtocolStrings(
+		toGeneratedProtocolFrame(frame),
+	);
+	return protocol.encodeProtocolFrame(generated);
 }
 
 export function decodeBareProtocolFrame(
