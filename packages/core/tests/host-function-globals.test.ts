@@ -134,6 +134,62 @@ execFile("node", ["/app/parent.mjs"], (error, stdout, stderr) => {
 		});
 	}, 120_000);
 
+	test("async child processes accept arguments up to maxProcessArgvBytes", async () => {
+		let calls = 0;
+		vm = await AgentOs.create({
+			permissions: ALLOW_ALL_VM_PERMISSIONS,
+			limits: { resources: { maxProcessArgvBytes: 400_000 } },
+			hostFunctions: {
+				store: {
+					save: {
+						inputSchema: z.object({ text: z.string() }),
+						execute: ({ text }: { text: string }) => {
+							calls++;
+							return text.length;
+						},
+					},
+				},
+			},
+		});
+		// Async spawn must accept any argv the kernel admits, not only argv that
+		// fits the 256 KiB bridge response and handle-description budgets.
+		await vm.writeFile(
+			"/app/spawn.mjs",
+			`import { promisify } from "node:util";
+import { execFile } from "node:child_process";
+const [kind, size] = [process.argv[2], Number(process.argv[3])];
+const text = "a".repeat(size);
+try {
+	const { stdout } = kind === "host"
+		? await promisify(execFile)("agentos-store", ["save", "--text", text])
+		: await promisify(execFile)("node", ["-e", "console.log(JSON.stringify({ result: process.argv[1].length }))", text]);
+	console.log(JSON.stringify({ result: JSON.parse(stdout).result }));
+} catch (error) {
+	console.log(JSON.stringify({ error: String(error.message) }));
+}`,
+		);
+		const spawnWith = async (kind: "host" | "node", size: number) => {
+			const run = await runNode(vm as AgentOs, "node", [
+				"/app/spawn.mjs",
+				kind,
+				String(size),
+			]);
+			expect(run.exitCode, run.stderr).toBe(0);
+			return lastJsonLine(run.stdout) as { result?: number; error?: string };
+		};
+
+		expect(await spawnWith("host", 300_000)).toEqual({ result: 300_000 });
+		expect(calls).toBe(1);
+		expect(await spawnWith("host", 300_000)).toEqual({ result: 300_000 });
+		expect(calls).toBe(2);
+		expect(await spawnWith("node", 300_000)).toEqual({ result: 300_000 });
+
+		// Argv over the kernel limit is rejected before the host function runs.
+		const rejected = await spawnWith("host", 450_000);
+		expect(rejected.error).toContain("limits.resources.maxProcessArgvBytes");
+		expect(calls).toBe(2);
+	}, 120_000);
+
 	test("inline executions keep the globals across a retained context", async () => {
 		vm = await AgentOs.create({
 			permissions: ALLOW_ALL_VM_PERMISSIONS,
