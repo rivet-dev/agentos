@@ -609,6 +609,7 @@ pub(super) fn spawn_host_function_process_events(request: HostFunctionProcessEve
     let failure_event_bytes_limit = Arc::clone(&pending_event_bytes_limit);
     let failure_vm_event_bytes_budget = Arc::clone(&vm_pending_event_bytes_budget);
     let failure_notify = Arc::clone(&event_notify);
+    let cancellation = runtime_context.clone();
     let spawn_result = runtime_context.spawn(agentos_driver_tokio::TaskClass::Runtime, async move {
                 let enqueue = |event| {
                     send_host_function_process_event_and_notify(
@@ -647,11 +648,21 @@ pub(super) fn spawn_host_function_process_events(request: HostFunctionProcessEve
                         if cancelled.load(Ordering::Acquire) {
                             return;
                         }
-                        let response = sidecar_requests.invoke_async(
-                            OwnershipScope::vm(connection_id, session_id, vm_id),
-                            SidecarRequestPayload::HostCallback(request),
-                            timeout,
-                        ).await;
+                        // VM teardown waits for this task. Once teardown has closed
+                        // the VM's admission scope, abandon the VM-side wait:
+                        // dropping the request unregisters its response waiter, and
+                        // a later host reply is discarded as a stale response. The
+                        // host callback itself is not interrupted. `biased` checks
+                        // teardown first so no callback is sent after it began.
+                        let response = tokio::select! {
+                            biased;
+                            () = cancellation.admission_closed() => return,
+                            response = sidecar_requests.invoke_async(
+                                OwnershipScope::vm(connection_id, session_id, vm_id),
+                                SidecarRequestPayload::HostCallback(request),
+                                timeout,
+                            ) => response,
+                        };
                         if cancelled.load(Ordering::Acquire) {
                             return;
                         }
