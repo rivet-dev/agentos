@@ -6,6 +6,25 @@ import {
 } from "../src/sandbox.js";
 
 describe("AgentOsOptions validation", () => {
+	test("rejects V8 heap limits below the supported minimum", () => {
+		expect(
+			agentOsOptionsSchema.safeParse({
+				limits: { jsRuntime: { v8HeapLimitMb: 9 } },
+			}).success,
+		).toBe(false);
+		expect(
+			agentOsOptionsSchema.safeParse({
+				limits: { jsRuntime: { v8HeapLimitMb: 10 } },
+			}).success,
+		).toBe(true);
+	});
+
+	test("AgentOs.create rejects an unsupported V8 heap before booting", async () => {
+		await expect(
+			AgentOs.create({ limits: { jsRuntime: { v8HeapLimitMb: 9 } } }),
+		).rejects.toThrow(/v8HeapLimitMb.*10 MB/);
+	});
+
 	test("accepts a complete initial environment including an explicit empty map", () => {
 		expect(agentOsOptionsSchema.safeParse({ environment: {} }).success).toBe(
 			true,

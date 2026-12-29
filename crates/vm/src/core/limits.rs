@@ -1833,10 +1833,13 @@ pub fn validate_vm_limits(
             return Err(SidecarCoreError::new("limits.jsRuntime.v8SerializationLimitBytes must be positive and no larger than the configured V8 heap"));
         }
     }
-    if let Some(0) = limits.js_runtime.v8_heap_limit_mb {
-        return Err(SidecarCoreError::new(
-            "limits.js_runtime.v8_heap_limit_mb must be greater than zero".to_string(),
-        ));
+    if let Some(mb) = limits.js_runtime.v8_heap_limit_mb {
+        if mb < 10 {
+            return Err(SidecarCoreError::new(
+                "limits.jsRuntime.v8HeapLimitMb must be at least 10 MB; set it to 10 or greater"
+                    .to_string(),
+            ));
+        }
     }
     if limits.js_runtime.import_cache_materialize_timeout_ms == 0 {
         return Err(SidecarCoreError::new(

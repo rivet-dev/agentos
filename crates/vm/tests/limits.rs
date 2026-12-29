@@ -119,6 +119,30 @@ fn overrides_only_present_keys() {
 }
 
 #[test]
+fn rejects_v8_heap_limits_below_supported_minimum() {
+    let config = VmLimitsConfig {
+        js_runtime: Some(JsRuntimeLimitsConfig {
+            v8_heap_limit_mb: Some(9),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let error = vm_limits_from_config(Some(&config), SIDECAR_FRAME_CAP).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("limits.jsRuntime.v8HeapLimitMb must be at least 10 MB"));
+
+    let valid_config = VmLimitsConfig {
+        js_runtime: Some(JsRuntimeLimitsConfig {
+            v8_heap_limit_mb: Some(10),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(vm_limits_from_config(Some(&valid_config), SIDECAR_FRAME_CAP).is_ok());
+}
+
+#[test]
 fn resources_subset_threads_through() {
     let config = VmLimitsConfig {
         resources: Some(ResourceLimitsConfig {
