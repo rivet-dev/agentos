@@ -733,7 +733,7 @@ fn open_owned_kernel_fetch_socket(
         serialize_kernel_http_fetch_request(port, path, options, headers, body_bytes)?;
     open_owned_kernel_http_socket(
         vm,
-        target_process_id,
+        KernelHttpProcessTarget::root(target_process_id),
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
         &request_bytes,
         enforce_stream_limit,
@@ -741,9 +741,27 @@ fn open_owned_kernel_fetch_socket(
     )
 }
 
+/// The process that owns the kernel socket. A descendant HTTP call must not
+/// acquire the root process's identity or outlive a stale process identity.
+pub(in crate::execution) struct KernelHttpProcessTarget<'a> {
+    pub(in crate::execution) root_id: &'a str,
+    pub(in crate::execution) child_path: &'a [&'a str],
+    pub(in crate::execution) expected_identity: Option<(u64, u32)>,
+}
+
+impl<'a> KernelHttpProcessTarget<'a> {
+    fn root(root_id: &'a str) -> Self {
+        Self {
+            root_id,
+            child_path: &[],
+            expected_identity: None,
+        }
+    }
+}
+
 fn open_owned_kernel_http_socket(
     vm: &crate::state::VmHandle,
-    target_process_id: &str,
+    target: KernelHttpProcessTarget<'_>,
     address: SocketAddr,
     request_bytes: &[u8],
     enforce_stream_limit: bool,
@@ -765,13 +783,23 @@ fn open_owned_kernel_http_socket(
             reserve_capability(&vm.capabilities, CapabilityKind::TcpSocket)?;
         let kernel_pid = vm
             .active_processes
-            .get(target_process_id)
+            .get(target.root_id)
+            .and_then(|root| {
+                target.child_path.iter().try_fold(root, |process, id| process.child_processes.get(*id))
+            })
             .ok_or_else(|| {
-                VmError::InvalidState(format!(
-                    "vm.fetch target process disappeared: {target_process_id}"
-                ))
+                if target.expected_identity.is_some() {
+                    VmError::host("ESTALE", "HTTP target process disappeared")
+                } else {
+                    VmError::InvalidState(format!(
+                        "vm.fetch target process disappeared: {}", target.root_id
+                    ))
+                }
             })?
             .kernel_pid;
+        if target.expected_identity.is_some_and(|identity| identity != (vm.generation, kernel_pid)) {
+            return Err(VmError::host("ESTALE", "HTTP target process identity changed"));
+        }
         let socket_id = vm
             .kernel
             .socket_create(EXECUTION_DRIVER_NAME, kernel_pid, if address.is_ipv4() {
@@ -842,7 +870,7 @@ fn open_owned_kernel_http_socket(
             notify: Some(Arc::clone(&notify)),
             capability_id: capability.id(),
             capability_generation: capability.generation(),
-            target_id: format!("vm-fetch:{target_process_id}:{socket_id}"),
+            target_id: format!("vm-fetch:{}:{socket_id}", target.root_id),
             event: KernelSocketReadinessEvent::Data,
             live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         };
@@ -1220,7 +1248,7 @@ async fn collect_owned_http_response(
 pub(in crate::execution) async fn dispatch_owned_kernel_http_request(
     vm_id: &str,
     vm: &crate::state::VmHandle,
-    process_id: &str,
+    target: KernelHttpProcessTarget<'_>,
     address: SocketAddr,
     request: BoundedHttpRequest,
 ) -> Result<Value, VmError> {
@@ -1258,7 +1286,7 @@ pub(in crate::execution) async fn dispatch_owned_kernel_http_request(
             ))
         })??;
     let operation = async {
-        let socket = open_owned_kernel_http_socket(vm, process_id, address, &[], false, false)?;
+        let socket = open_owned_kernel_http_socket(vm, target, address, &[], false, false)?;
         let tls = if request.url.scheme() == "https" {
             let endpoint = vm.try_read("get owned HTTP TLS endpoint", |vm| {
                 let peer = vm

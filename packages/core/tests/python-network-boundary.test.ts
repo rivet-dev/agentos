@@ -7,6 +7,27 @@ import { join } from "node:path";
 import { expect, test } from "vitest";
 import { AgentOs } from "../src/index.js";
 
+// Both shell execution and a guest JS subprocess create descendant processes;
+// the direct Python API exercises the root dispatcher.
+async function runPythonHttpProbe(
+	vm: AgentOs,
+	mode: "argv" | "direct" | "shell" | "subprocess",
+	code: string,
+) {
+	const output = { capture: "all" as const };
+	if (mode === "argv") return vm.execArgv("python", ["-c", code]);
+	if (mode === "direct") return vm.python.execute(code, { output });
+	await vm.writeFile("/app/python-http-probe.py", code);
+	if (mode === "shell") {
+		return vm.process.exec("python3 /app/python-http-probe.py", { output });
+	}
+	return vm.javascript.execute(
+		`const { execFileSync } = require("node:child_process");
+console.log(execFileSync("python3", ["/app/python-http-probe.py"], { encoding: "utf8" }).trim());`,
+		{ output },
+	);
+}
+
 test.each([
 	{ name: "default policy", permissions: {} },
 	{ name: "network deny", permissions: { network: "deny" as const } },
@@ -24,19 +45,19 @@ test.each([
 	let vm: AgentOs | undefined;
 	try {
 		vm = await AgentOs.create({ permissions });
-		const result = await vm.execArgv("python", [
-			"-c",
-			`
+		const code = `
 import urllib.request
 try:
     print(urllib.request.urlopen("http://127.0.0.1:${port}/private").read().decode())
 except Exception as error:
     print(type(error).__name__ + ": " + str(error))
-`,
-		]);
-		expect(result.exitCode, result.stderr).toBe(0);
-		expect(hostRequests, result.stdout).toBe(0);
-		expect(result.stdout).toMatch(/ECONNREFUSED|EACCES|loopbackExemptPorts/);
+`;
+		for (const mode of ["argv", "direct", "shell", "subprocess"] as const) {
+			const result = await runPythonHttpProbe(vm, mode, code);
+			expect(result.exitCode, `${mode}: ${result.stderr}`).toBe(0);
+			expect(hostRequests, result.stdout).toBe(0);
+			expect(result.stdout).toMatch(/ECONNREFUSED|EACCES|loopbackExemptPorts/);
+		}
 	} finally {
 		await vm?.dispose();
 		await new Promise<void>((resolve, reject) =>
@@ -97,28 +118,32 @@ server.listen(3000, ${JSON.stringify(host === "[::1]" ? "::1" : "0.0.0.0")}, () 
 				} finally {
 					clearTimeout(readyTimer);
 				}
-				const result = await vm.execArgv("python", [
-					"-c",
-					`
+				const code = `
 import urllib.request, json
 request = urllib.request.Request("http://${host}:3000/binary?q=one", data=bytes([0,255,128,10,13,90]), method="POST")
 with urllib.request.urlopen(request) as response:
     print(json.dumps({"status": response.status, "body": response.read().hex(), "headers": response.headers.get_all("x-duplicate"), "cookies": response.headers.get_all("set-cookie"), "constructor": response.headers["constructor"], "host": response.headers["x-host"], "path": response.headers["x-path"]}))
-`,
-				]);
-				expect(result.exitCode, result.stderr).toBe(0);
-				expect(JSON.parse(result.stdout.trim())).toEqual({
-					status: 201,
-					body: "00ff800a0d5a",
-					headers: ["one", "two"],
-					cookies: [
-						"first=one; Expires=Wed, 01 Jan 2031 00:00:00 GMT",
-						"second=two",
-					],
-					constructor: "exact-field",
-					host: `${host}:3000`,
-					path: "/binary?q=one",
-				});
+`;
+				const modes =
+					host === "127.0.0.1" && name === "network deny"
+						? (["argv", "direct", "shell", "subprocess"] as const)
+						: (["argv"] as const);
+				for (const mode of modes) {
+					const result = await runPythonHttpProbe(vm, mode, code);
+					expect(result.exitCode, `${mode}: ${result.stderr}`).toBe(0);
+					expect(JSON.parse(result.stdout.trim())).toEqual({
+						status: 201,
+						body: "00ff800a0d5a",
+						headers: ["one", "two"],
+						cookies: [
+							"first=one; Expires=Wed, 01 Jan 2031 00:00:00 GMT",
+							"second=two",
+						],
+						constructor: "exact-field",
+						host: `${host}:3000`,
+						path: "/binary?q=one",
+					});
+				}
 			} finally {
 				if (serverPid) {
 					await vm.process.kill(serverPid);
@@ -144,13 +169,13 @@ test("Python HTTP can reach an explicitly exempted host loopback port", async ()
 			permissions: { network: "allow" },
 			loopbackExemptPorts: [port],
 		});
-		const result = await vm.execArgv("python", [
-			"-c",
-			`import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:${port}/").read().decode())`,
-		]);
-		expect(result.exitCode, result.stderr).toBe(0);
-		expect(result.stdout.trim()).toBe("explicit-host-access");
-		expect(requests).toBe(1);
+		const code = `import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:${port}/").read().decode())`;
+		for (const mode of ["argv", "direct", "shell", "subprocess"] as const) {
+			const result = await runPythonHttpProbe(vm, mode, code);
+			expect(result.exitCode, `${mode}: ${result.stderr}`).toBe(0);
+			expect(result.stdout.trim()).toBe("explicit-host-access");
+		}
+		expect(requests).toBe(4);
 	} finally {
 		await vm?.dispose();
 		await new Promise<void>((resolve, reject) =>

@@ -11711,6 +11711,21 @@ where
                 )?;
                 return Ok(None);
             }
+            if let HostOperation::Network(
+                operation @ crate::executor::host::NetworkOperation::HttpRequest { .. },
+            ) = operation
+            {
+                let future = host_dispatch::dispatch_context_http_operation(
+                    self,
+                    vm_id,
+                    process_id,
+                    &child_path,
+                    operation,
+                    reply,
+                )?;
+                let work: Work = Box::pin(async move { future.await.map(|_| ()) });
+                return Ok(Some(work));
+            }
             let dns_operation = match &operation {
                 HostOperation::Network(operation)
                     if matches!(
