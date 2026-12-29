@@ -367,7 +367,12 @@ export const agentOsLimitsSchema = z
 				maxReadlineHistoryEntries: positiveInteger
 					.max(Number.MAX_SAFE_INTEGER)
 					.optional(),
-				v8HeapLimitMb: positiveInteger.optional(),
+				v8HeapLimitMb: positiveInteger
+					.min(
+						10,
+						"limits.jsRuntime.v8HeapLimitMb must be at least 10 MB; set it to 10 or greater",
+					)
+					.optional(),
 				v8SerializationLimitBytes: positiveInteger
 					.max(Number.MAX_SAFE_INTEGER)
 					.optional(),
