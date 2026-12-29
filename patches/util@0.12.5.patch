@@ -1,0 +1,104 @@
+diff --git a/util.js b/util.js
+index 6db393e279126c82e074539649053a2cf314206a..063f40db5743d2d9fe365a1e10eaff28aa60cba2 100644
+--- a/util.js
++++ b/util.js
+@@ -263,6 +263,12 @@ function formatValue(ctx, value, recurseTimes) {
+     return formatError(value);
+   }
+ 
++  // Map and Set entries are internal slots, not enumerable properties.
++  var collection = getCollection(value);
++  if (collection) {
++    return formatCollection(ctx, value, collection, recurseTimes, visibleKeys, keys);
++  }
++
+   // Some type of object without properties can be shortcutted.
+   if (keys.length === 0) {
+     if (isFunction(value)) {
+@@ -338,6 +344,75 @@ function formatValue(ctx, value, recurseTimes) {
+ }
+ 
+ 
++// Use native size getters to verify the internal slots, rather than trusting
++// Symbol.toStringTag (which a plain object can spoof). Capture the iterators
++// so custom instance methods cannot hide entries or make inspection loop.
++var mapSize = typeof Map === 'function' && Object.getOwnPropertyDescriptor(Map.prototype, 'size').get;
++var setSize = typeof Set === 'function' && Object.getOwnPropertyDescriptor(Set.prototype, 'size').get;
++var mapEntries = mapSize && Map.prototype.entries;
++var setValues = setSize && Set.prototype.values;
++var mapNext = mapSize && Object.getPrototypeOf(mapEntries.call(new Map())).next;
++var setNext = setSize && Object.getPrototypeOf(setValues.call(new Set())).next;
++
++function getCollection(value) {
++  try {
++    if (mapSize && exports.types.isMap(value)) {
++      return { name: 'Map', size: mapSize.call(value), iterator: mapEntries, next: mapNext };
++    }
++    if (setSize && exports.types.isSet(value)) {
++      return { name: 'Set', size: setSize.call(value), iterator: setValues, next: setNext };
++    }
++  } catch (error) {
++    // A spoofed tag or a proxy lacks the native collection's internal slots.
++    if (!(error instanceof TypeError)) throw error;
++  }
++}
++
++function formatCollection(ctx, value, collection, recurseTimes, visibleKeys, keys) {
++  var prefix = collection.name + '(' + collection.size + ') ';
++  if (collection.size === 0 && keys.length === 0) return prefix + '{}';
++  if (recurseTimes < 0) return ctx.stylize('[' + collection.name + ']', 'special');
++
++  var depth = isNull(recurseTimes) ? null : recurseTimes - 1;
++  var max = isUndefined(ctx.maxArrayLength) ? 100 : ctx.maxArrayLength;
++  if (max === null || Number.isNaN(max)) max = Infinity;
++  else max = Math.max(0, Math.floor(max));
++  var output = [];
++  var iterator = collection.iterator.call(value);
++  var count = 0;
++  ctx.seen.push(value);
++  try {
++    var formatEntry = function(entry) {
++      return ctx.seen.indexOf(entry) < 0
++        ? formatValue(ctx, entry, depth)
++        : ctx.stylize('[Circular]', 'special');
++    };
++    // Size is captured before formatting: custom inspect hooks may mutate
++    // the collection, but must not extend this iteration without bound.
++    while (count < Math.min(collection.size, max)) {
++      var item = collection.next.call(iterator);
++      if (item.done) break;
++      output.push(collection.name === 'Map'
++        ? formatEntry(item.value[0]) + ' => ' + formatEntry(item.value[1])
++        : formatEntry(item.value));
++      count++;
++    }
++    var remaining = collection.size - count;
++    if (remaining > 0) {
++      output.push('... ' + remaining + ' more item' + (remaining === 1 ? '' : 's'));
++    }
++    keys.forEach(function(key) {
++      output.push(formatProperty(ctx, value, recurseTimes, visibleKeys, key, false));
++    });
++    if (ctx.sorted === true || typeof ctx.sorted === 'function') {
++      output.sort(typeof ctx.sorted === 'function' ? ctx.sorted : undefined);
++    }
++  } finally {
++    ctx.seen.pop();
++  }
++  return prefix + reduceToSingleString(output, '', ['{', '}']);
++}
++
+ function formatPrimitive(ctx, value) {
+   if (isUndefined(value))
+     return ctx.stylize('undefined', 'undefined');
+@@ -349,6 +424,10 @@ function formatPrimitive(ctx, value) {
+   }
+   if (isNumber(value))
+     return ctx.stylize('' + value, 'number');
++  if (typeof value === 'bigint')
++    return ctx.stylize(String(value) + 'n', 'number');
++  if (isSymbol(value))
++    return ctx.stylize(String(value), 'string');
+   if (isBoolean(value))
+     return ctx.stylize('' + value, 'boolean');
+   // For some reason typeof null is "object", so special case here.
