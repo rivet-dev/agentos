@@ -3283,9 +3283,6 @@ fn load_module_via_ipc(
             if response.status != 2 || response.payload.len() > MODULE_SOURCE_CHUNK_BYTES {
                 return Err("invalid ranged module-source response".into());
             }
-            if response.payload.is_empty() {
-                break;
-            }
             let needed = source
                 .len()
                 .checked_add(response.payload.len())
@@ -3327,6 +3324,9 @@ fn load_module_via_ipc(
                 }
             }
             source.extend_from_slice(&response.payload);
+            if response.payload.len() < MODULE_SOURCE_CHUNK_BYTES {
+                break;
+            }
         }
         let source = String::from_utf8(source)
             .map_err(|error| format!("module {resolved_path} is not valid UTF-8: {error}"))?;
@@ -4643,6 +4643,7 @@ mod tests {
     use super::*;
     use crate::bridge;
     use crate::host_call::BridgeCallContext;
+    use crate::ipc_binary::{read_frame, write_frame, BinaryFrame};
     use crate::isolate;
     use std::collections::HashMap;
     use std::io::{Cursor, Write};
@@ -8710,22 +8711,11 @@ export const file = new File([], "empty.txt");
                 },
             )
             .unwrap();
-            // Ranged source loading ends with a raw empty EOF frame.
             crate::ipc_binary::write_frame(
                 &mut response_buf,
                 &crate::ipc_binary::BinaryFrame::BridgeResponse {
                     session_id: String::new(),
                     call_id: 4,
-                    status: 2,
-                    payload: Vec::new(),
-                },
-            )
-            .unwrap();
-            crate::ipc_binary::write_frame(
-                &mut response_buf,
-                &crate::ipc_binary::BinaryFrame::BridgeResponse {
-                    session_id: String::new(),
-                    call_id: 5,
                     status: 0,
                     payload: v8_serialize_str(&mut iso, &ctx, "module"),
                 },
@@ -9447,8 +9437,38 @@ export const file = new File([], "empty.txt");
             );
         }
 
-        // Part 69: Dynamic import works after execute_module returns
-        {
+        // Part 69: Dynamic import after execute_module returns, covering empty,
+        // short, chunk-boundary (64 KiB - 1 / 64 KiB / 64 KiB + 1), and a UTF-8
+        // character split across chunks.
+        let prefix = "export const value = '";
+        let suffix = "';";
+        let full = MODULE_SOURCE_CHUNK_BYTES - prefix.len() - suffix.len();
+        let first = "a".repeat(MODULE_SOURCE_CHUNK_BYTES - prefix.len() - 1);
+        let second = "z".repeat(MODULE_SOURCE_CHUNK_BYTES);
+        for (source, expected_value, expected_loads) in [
+            (String::new(), "undefined".to_owned(), 1_usize),
+            (format!("{prefix}42{suffix}"), "42".to_owned(), 1),
+            (
+                format!("{prefix}{}{suffix}", "x".repeat(full - 1)),
+                "x".repeat(full - 1),
+                1,
+            ),
+            (
+                format!("{prefix}{}{suffix}", "x".repeat(full)),
+                "x".repeat(full),
+                2,
+            ),
+            (
+                format!("{prefix}{}{suffix}", "x".repeat(full + 1)),
+                "x".repeat(full + 1),
+                2,
+            ),
+            (
+                format!("{prefix}{first}é{second}{suffix}"),
+                format!("{first}é{second}"),
+                3,
+            ),
+        ] {
             let mut iso = isolate::create_isolate(None);
             iso.set_host_import_module_dynamically_callback(dynamic_import_callback);
             iso.set_host_initialize_import_meta_object_callback(import_meta_object_callback);
@@ -9457,9 +9477,9 @@ export const file = new File([], "empty.txt");
             let mut response_buf = Vec::new();
 
             let resolve_result = v8_serialize_str(&mut iso, &ctx, "/dep.mjs");
-            crate::ipc_binary::write_frame(
+            write_frame(
                 &mut response_buf,
-                &crate::ipc_binary::BinaryFrame::BridgeResponse {
+                &BinaryFrame::BridgeResponse {
                     session_id: String::new(),
                     call_id: 1,
                     status: 0,
@@ -9468,41 +9488,34 @@ export const file = new File([], "empty.txt");
             )
             .unwrap();
 
-            let load_result = b"export const value = 42;".to_vec();
-            crate::ipc_binary::write_frame(
+            for index in 0..expected_loads {
+                let start = index * MODULE_SOURCE_CHUNK_BYTES;
+                let end = (start + MODULE_SOURCE_CHUNK_BYTES).min(source.len());
+                write_frame(
+                    &mut response_buf,
+                    &BinaryFrame::BridgeResponse {
+                        session_id: String::new(),
+                        call_id: 2 + index as u64,
+                        status: 2,
+                        payload: source.as_bytes()[start..end].to_vec(),
+                    },
+                )
+                .unwrap();
+            }
+            write_frame(
                 &mut response_buf,
-                &crate::ipc_binary::BinaryFrame::BridgeResponse {
+                &BinaryFrame::BridgeResponse {
                     session_id: String::new(),
-                    call_id: 2,
-                    status: 2,
-                    payload: load_result,
-                },
-            )
-            .unwrap();
-            // Ranged source loading ends with a raw empty EOF frame.
-            crate::ipc_binary::write_frame(
-                &mut response_buf,
-                &crate::ipc_binary::BinaryFrame::BridgeResponse {
-                    session_id: String::new(),
-                    call_id: 3,
-                    status: 2,
-                    payload: Vec::new(),
-                },
-            )
-            .unwrap();
-            crate::ipc_binary::write_frame(
-                &mut response_buf,
-                &crate::ipc_binary::BinaryFrame::BridgeResponse {
-                    session_id: String::new(),
-                    call_id: 4,
+                    call_id: 2 + expected_loads as u64,
                     status: 0,
                     payload: v8_serialize_str(&mut iso, &ctx, "module"),
                 },
             )
             .unwrap();
 
+            let writer_buf = Arc::new(Mutex::new(Vec::new()));
             let bridge_ctx = BridgeCallContext::new(
-                Box::new(Vec::new()),
+                Box::new(SharedWriter(Arc::clone(&writer_buf))),
                 Box::new(Cursor::new(response_buf)),
                 "test-session".into(),
             );
@@ -9545,7 +9558,21 @@ export const file = new File([], "empty.txt");
                 assert!(tc.exception().is_none());
             }
 
-            assert_eq!(eval(&mut iso, &ctx, "String(globalThis.__depValue)"), "42");
+            assert_eq!(
+                eval(&mut iso, &ctx, "String(globalThis.__depValue)"),
+                expected_value
+            );
+            let written = writer_buf.lock().unwrap();
+            let mut frames = written.as_slice();
+            let mut loads = 0_usize;
+            while !frames.is_empty() {
+                let frame = read_frame(&mut frames).unwrap();
+                if matches!(frame, BinaryFrame::BridgeCall { method, .. } if method == "_loadFile")
+                {
+                    loads += 1;
+                }
+            }
+            assert_eq!(loads, expected_loads);
             clear_module_state();
         }
     }
