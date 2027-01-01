@@ -2778,7 +2778,11 @@ impl<F: VirtualFileSystem + 'static> KernelVm<F> {
             identity.euid = identity.uid;
             identity.egid = identity.gid;
         }
-        let stat = self.filesystem.stat(path)?;
+        let stat = self.stat_internal(Some(pid), path)?;
+        if is_proc_path(path) {
+            // Synthetic proc nodes have no xattrs, so there is no ACL to read.
+            return check_dac_mode(&identity, &stat, access & 0o7, path);
+        }
         self.check_dac_mode_with_acl(&identity, &stat, access & 0o7, path)
     }
 

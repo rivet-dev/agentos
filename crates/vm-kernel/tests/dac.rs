@@ -1206,6 +1206,41 @@ fn access_acl_enforces_named_entries_mask_and_chmod_synchronization() {
 }
 
 #[test]
+fn access_checks_proc_nodes_by_their_mode() {
+    let mut kernel = kernel();
+    let alice = process_as(&mut kernel, 1000);
+
+    for path in [
+        "/proc",
+        "/proc/self",
+        "/proc/self/status",
+        "/proc/cpuinfo",
+        "/proc/version",
+    ] {
+        kernel
+            .access_for_process(DRIVER, alice, path, 0o4, false)
+            .unwrap_or_else(|error| panic!("R_OK on {path}: {error}"));
+    }
+    kernel
+        .access_for_process(DRIVER, alice, "/proc/self", 0o1, false)
+        .unwrap();
+    assert_eq!(
+        kernel
+            .access_for_process(DRIVER, alice, "/proc/cpuinfo", 0o2, false)
+            .unwrap_err()
+            .code(),
+        "EACCES"
+    );
+    assert_eq!(
+        kernel
+            .access_for_process(DRIVER, alice, "/proc/missing", 0o4, false)
+            .unwrap_err()
+            .code(),
+        "ENOENT"
+    );
+}
+
+#[test]
 fn chmod_fchmod_and_access_acl_clear_setgid_outside_process_groups() {
     let mut kernel = kernel();
     kernel.mkdir("/work", false).unwrap();
