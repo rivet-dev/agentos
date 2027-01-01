@@ -1,4 +1,5 @@
 import { exposeCustomGlobal } from "../global-exposure.js";
+import { stringDecoderStdlibModuleNs } from "../prelude.js";
 import { __export } from "../vendor/esbuild-runtime.js";
 import {
 	bindAsyncContextFrame,
@@ -1590,6 +1591,40 @@ var ChildProcess = class {
 		queueMicrotask(() => this.emit("close", this.exitCode, this.signalCode));
 	}
 };
+// Child output is framed as bytes, not text. Keep a decoder per stream so a
+// UTF-8 character may span multiple frames without being replaced.
+function createExecOutput() {
+	const StringDecoder =
+		stringDecoderStdlibModuleNs.StringDecoder ??
+		stringDecoderStdlibModuleNs.default?.StringDecoder;
+	let decoder = new StringDecoder("utf8");
+	let output = "";
+	let bytes = 0;
+	let finished = false;
+	return {
+		append(data) {
+			if (finished) return bytes;
+			if (typeof data === "string") {
+				// A caller may have explicitly configured the stream's encoding.
+				output += decoder.end() + data;
+				decoder = new StringDecoder("utf8");
+				bytes += Buffer.byteLength(data);
+			} else {
+				const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
+				output += decoder.write(chunk);
+				bytes += chunk.length;
+			}
+			return bytes;
+		},
+		finish() {
+			if (!finished) {
+				output += decoder.end();
+				finished = true;
+			}
+			return output;
+		},
+	};
+}
 function exec(command, options, callback) {
 	if (typeof options === "function") {
 		callback = options;
@@ -1602,14 +1637,12 @@ function exec(command, options, callback) {
 	child.spawnargs = [command];
 	child.spawnfile = command;
 	const maxBuffer = options?.maxBuffer ?? 1024 * 1024;
-	let stdout = "";
-	let stderr = "";
-	let stdoutBytes = 0;
-	let stderrBytes = 0;
+	const stdoutOutput = createExecOutput();
+	const stderrOutput = createExecOutput();
 	let maxBufferExceeded = false;
 	let callbackSettled = false;
 	let spawnError = null;
-	const finishExec = (error) => {
+	const finishExec = (error, stdout, stderr) => {
 		if (!callback || callbackSettled) {
 			return;
 		}
@@ -1618,27 +1651,23 @@ function exec(command, options, callback) {
 	};
 	child.stdout.on("data", (data) => {
 		if (maxBufferExceeded) return;
-		const chunk = String(data);
-		stdout += chunk;
-		stdoutBytes += chunk.length;
-		if (stdoutBytes > maxBuffer) {
+		if (stdoutOutput.append(data) > maxBuffer) {
 			maxBufferExceeded = true;
 			child.kill("SIGTERM");
 		}
 	});
 	child.stderr.on("data", (data) => {
 		if (maxBufferExceeded) return;
-		const chunk = String(data);
-		stderr += chunk;
-		stderrBytes += chunk.length;
-		if (stderrBytes > maxBuffer) {
+		if (stderrOutput.append(data) > maxBuffer) {
 			maxBufferExceeded = true;
 			child.kill("SIGTERM");
 		}
 	});
 	child.on("close", (...args) => {
 		const code = args[0];
-		if (callback) {
+		if (callback && !callbackSettled) {
+			const stdout = stdoutOutput.finish();
+			const stderr = stderrOutput.finish();
 			if (maxBufferExceeded) {
 				const err = new Error("stdout maxBuffer length exceeded");
 				err.code = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
@@ -1646,7 +1675,7 @@ function exec(command, options, callback) {
 				err.cmd = command;
 				err.stdout = stdout;
 				err.stderr = stderr;
-				finishExec(err);
+				finishExec(err, stdout, stderr);
 			} else if (code !== 0 && spawnError == null) {
 				const err = new Error("Command failed: " + command);
 				err.code = code;
@@ -1655,20 +1684,22 @@ function exec(command, options, callback) {
 				err.cmd = command;
 				err.stdout = stdout;
 				err.stderr = stderr;
-				finishExec(err);
+				finishExec(err, stdout, stderr);
 			} else {
-				finishExec(null);
+				finishExec(null, stdout, stderr);
 			}
 		}
 	});
 	child.on("error", (err) => {
-		if (callback) {
+		if (callback && !callbackSettled) {
+			const stdout = stdoutOutput.finish();
+			const stderr = stderrOutput.finish();
 			const error = err instanceof Error ? err : new Error(String(err));
 			spawnError = error;
 			error.cmd = command;
 			error.stdout = stdout;
 			error.stderr = stderr;
-			finishExec(error);
+			finishExec(error, stdout, stderr);
 		}
 	});
 	return child;
@@ -2256,25 +2287,19 @@ function execFile(file, args, options, callback) {
 	}
 	const maxBuffer = opts.maxBuffer ?? 1024 * 1024;
 	const child = spawn(file, argsArray, opts);
-	let stdout = "";
-	let stderr = "";
-	let stdoutBytes = 0;
-	let stderrBytes = 0;
+	const stdoutOutput = createExecOutput();
+	const stderrOutput = createExecOutput();
 	let maxBufferExceeded = false;
 	child.stdout.on("data", (data) => {
-		const chunk = String(data);
-		stdout += chunk;
-		stdoutBytes += chunk.length;
-		if (stdoutBytes > maxBuffer && !maxBufferExceeded) {
+		if (maxBufferExceeded) return;
+		if (stdoutOutput.append(data) > maxBuffer) {
 			maxBufferExceeded = true;
 			child.kill("SIGTERM");
 		}
 	});
 	child.stderr.on("data", (data) => {
-		const chunk = String(data);
-		stderr += chunk;
-		stderrBytes += chunk.length;
-		if (stderrBytes > maxBuffer && !maxBufferExceeded) {
+		if (maxBufferExceeded) return;
+		if (stderrOutput.append(data) > maxBuffer) {
 			maxBufferExceeded = true;
 			child.kill("SIGTERM");
 		}
@@ -2282,6 +2307,8 @@ function execFile(file, args, options, callback) {
 	child.on("close", (...args2) => {
 		const code = args2[0];
 		if (cb) {
+			const stdout = stdoutOutput.finish();
+			const stderr = stderrOutput.finish();
 			if (maxBufferExceeded) {
 				const err = new Error("stdout maxBuffer length exceeded");
 				err.code = "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
@@ -2302,7 +2329,7 @@ function execFile(file, args, options, callback) {
 	});
 	child.on("error", (err) => {
 		if (cb) {
-			cb(err, stdout, stderr);
+			cb(err, stdoutOutput.finish(), stderrOutput.finish());
 		}
 	});
 	return child;
