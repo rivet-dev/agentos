@@ -58,7 +58,7 @@ pub(super) async fn dispatch(
             })?;
         let socket = open_owned_kernel_http_socket(
             vm,
-            &process,
+            KernelHttpProcessTarget::root(&process),
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), payload.port),
             &[],
             false, // Raw TCP connections use the kernel socket quota, not the fetch quota.

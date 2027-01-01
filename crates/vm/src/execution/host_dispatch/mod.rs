@@ -2493,7 +2493,7 @@ where
     }
 }
 
-type OwnedContextHostFuture = Pin<
+pub(super) type OwnedContextHostFuture = Pin<
     Box<
         dyn Future<Output = Result<Option<(HostOperation, DirectHostReplyHandle)>, VmError>>
             + 'static,
@@ -2542,7 +2542,14 @@ where
     drop(vm);
     let result = match operation {
         HostOperation::Network(operation @ NetworkOperation::HttpRequest { .. }) => {
-            return dispatch_context_http_operation(sidecar, vm_id, process_id, operation, reply);
+            return dispatch_context_http_operation(
+                sidecar,
+                vm_id,
+                process_id,
+                &[],
+                operation,
+                reply,
+            );
         }
         HostOperation::Filesystem(FilesystemOperation::BootstrapDescriptors) => {
             network_compat::dispatch_context_fd_bootstrap(sidecar, vm_id, process_id, reply)?;
@@ -2927,6 +2934,16 @@ fn validate_context_host_call<B>(
     process_id: &str,
     reply: &DirectHostReplyHandle,
 ) -> Result<bool, VmError> {
+    validate_context_host_call_at_path(sidecar, vm_id, process_id, &[], reply)
+}
+
+fn validate_context_host_call_at_path<B>(
+    sidecar: &VmManager<B>,
+    vm_id: &str,
+    process_id: &str,
+    child_path: &[&str],
+    reply: &DirectHostReplyHandle,
+) -> Result<bool, VmError> {
     let Some(vm) = sidecar.vms.get(vm_id) else {
         reply
             .fail(HostServiceError::new(
@@ -2936,7 +2953,11 @@ fn validate_context_host_call<B>(
             .map_err(VmError::from)?;
         return Ok(false);
     };
-    let Some(process) = vm.active_processes.get(process_id) else {
+    let Some(process) = vm.active_processes.get(process_id).and_then(|root| {
+        child_path
+            .iter()
+            .try_fold(root, |process, id| process.child_processes.get(*id))
+    }) else {
         reply
             .fail(HostServiceError::new(
                 "ESTALE",
@@ -3038,10 +3059,11 @@ where
     Ok(())
 }
 
-fn dispatch_context_http_operation<B>(
+pub(super) fn dispatch_context_http_operation<B>(
     sidecar: &mut VmManager<B>,
     vm_id: &str,
     process_id: &str,
+    child_path: &[&str],
     operation: NetworkOperation,
     reply: DirectHostReplyHandle,
 ) -> Result<OwnedContextHostFuture, VmError>
@@ -3049,10 +3071,21 @@ where
     B: VmManagerHost + Send + 'static,
     BridgeError<B>: fmt::Debug + Send + Sync + 'static,
 {
-    if !validate_context_host_call(sidecar, vm_id, process_id, &reply)? {
+    if !validate_context_host_call_at_path(sidecar, vm_id, process_id, child_path, &reply)? {
         return Ok(Box::pin(async { Ok(None) }));
     }
-    let NetworkOperation::HttpRequest {
+    let identity = reply.identity();
+    let vm = sidecar
+        .vms
+        .get(vm_id)
+        .expect("validated HTTP host-call VM remains registered");
+    let operation = HostOperation::Network(operation);
+    if let Err(error) = authorize_host_operation(&vm.kernel, identity.pid, &operation) {
+        reply.fail(error).map_err(VmError::from)?;
+        return Ok(Box::pin(async { Ok(None) }));
+    }
+    drop(vm);
+    let HostOperation::Network(NetworkOperation::HttpRequest {
         url,
         method,
         headers,
@@ -3060,7 +3093,7 @@ where
         max_response_bytes,
         max_header_bytes,
         max_body_bytes,
-    } = operation
+    }) = operation
     else {
         return Err(VmError::host(
             "EINVAL",
@@ -3107,6 +3140,7 @@ where
         let process = vm
             .active_processes
             .get(process_id)
+            .and_then(|root| VmManager::<B>::active_process_by_path(root, child_path))
             .expect("validated HTTP host-call process remains registered");
         let kernel_pid = process.kernel_pid;
         let policy_body_limit = process.limits.http.max_fetch_response_bytes;
@@ -3178,11 +3212,20 @@ where
             .expect("validated HTTP VM remains registered");
         let vm_id = vm_id.to_owned();
         let process_id = process_id.to_owned();
+        let child_path = child_path
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect::<Vec<_>>();
         return Ok(Box::pin(async move {
+            let child_path = child_path.iter().map(String::as_str).collect::<Vec<_>>();
             let result = dispatch_owned_kernel_http_request(
                 &vm_id,
                 &vm,
-                &process_id,
+                KernelHttpProcessTarget {
+                    root_id: &process_id,
+                    child_path: &child_path,
+                    expected_identity: Some((identity.generation, identity.pid)),
+                },
                 resolved.guest_remote_addr,
                 request,
             )
