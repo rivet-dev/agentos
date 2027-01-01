@@ -30,6 +30,9 @@ const vm = await AgentOs.create({
 	defaultSoftware: true,
 	// Ports exempt from SSRF checks (for testing against host-side mock servers)
 	loopbackExemptPorts: [3000],
+	// One private host and port the VM may always reach over TCP, such as a
+	// control plane. Every other destination keeps the network policy.
+	networkExemptEndpoint: { host: "control-plane.internal", port: 6420 },
 	// Sidecar placement defaults to the shared `default` pool.
 	sidecar: { kind: "shared" },
 });

@@ -126,6 +126,7 @@ ports. Everything inside the VM works. Nothing crosses the VM boundary until you
 | Host environment variables | Unreachable | The `environment` option |
 | Host processes | Unreachable | None. Guest processes never become host processes. |
 | Outbound network and DNS | Denied | [Network permissions](/agentos/docs/permissions#network). |
+| Private and metadata addresses | Unreachable, even when network permissions allow outbound traffic | `networkExemptEndpoint`, one host and port |
 | Your backend and credentials | Unreachable | [Host functions](/agentos/docs/host-functions) you register, library only. Restrict them with the `hostFunction` scope. |
 
 ## Deny by default

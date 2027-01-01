@@ -60,7 +60,7 @@ pub(super) async fn dispatch(
             vm,
             &process,
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), payload.port),
-            &[],
+            Vec::new(),
             false, // Raw TCP connections use the kernel socket quota, not the fetch quota.
             true,
         )?;

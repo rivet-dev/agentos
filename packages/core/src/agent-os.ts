@@ -679,6 +679,11 @@ export interface AgentOsOptions<
 	/** Loopback ports to exempt from SSRF checks (for testing with host-side mock servers). */
 	loopbackExemptPorts?: number[];
 	/**
+	 * One host and port the VM always reaches over outbound TCP, whatever
+	 * `permissions.network` and the restricted address ranges say.
+	 */
+	networkExemptEndpoint?: { host: string; port: number };
+	/**
 	 * Allowed Node.js builtins for guest Node processes.
 	 * Defaults to the hardened builtin set used by the sidecar bridge.
 	 */
@@ -2827,6 +2832,9 @@ export class AgentOs {
 					...(sidecarPermissions ? { permissions: sidecarPermissions } : {}),
 					limits: options?.limits,
 					loopbackExemptPorts: options?.loopbackExemptPorts ?? [],
+					...(options?.networkExemptEndpoint
+						? { networkExemptEndpoint: options.networkExemptEndpoint }
+						: {}),
 					...(hostFunctionBootstrapCommands.length > 0
 						? { bootstrapCommands: hostFunctionBootstrapCommands }
 						: {}),

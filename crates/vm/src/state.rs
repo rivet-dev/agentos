@@ -1291,6 +1291,9 @@ impl SharedEventSink {
 pub(crate) struct SharedBridge<B> {
     pub(crate) inner: Arc<Mutex<B>>,
     pub(crate) permissions: Arc<Mutex<BTreeMap<String, PermissionsPolicy>>>,
+    /// Per VM, the endpoint that skips the network policy (`networkExemptEndpoint`).
+    pub(crate) network_exempt_endpoints:
+        Arc<Mutex<BTreeMap<String, vm_config::NetworkExemptEndpoint>>>,
     #[cfg(test)]
     pub(crate) set_vm_permissions_history: Arc<Mutex<Vec<(String, PermissionsPolicy)>>>,
     #[cfg(test)]
@@ -1304,6 +1307,7 @@ impl<B> Clone for SharedBridge<B> {
         Self {
             inner: Arc::clone(&self.inner),
             permissions: Arc::clone(&self.permissions),
+            network_exempt_endpoints: Arc::clone(&self.network_exempt_endpoints),
             #[cfg(test)]
             set_vm_permissions_history: Arc::clone(&self.set_vm_permissions_history),
             #[cfg(test)]
@@ -1971,6 +1975,52 @@ impl Drop for VmFetchReadinessRegistration {
     }
 }
 
+/// The capability of a VM fetch socket. No process owns it, so its release
+/// does not go through a process's capability table. Retiring its ID with the
+/// fairness broker here keeps the broker's retired IDs contiguous: an ID that
+/// is never retired leaves a gap, and the broker then keeps one range for every
+/// socket closed after it.
+#[derive(Debug)]
+pub(crate) struct VmFetchCapability {
+    lease: agentos_driver_tokio::capability::CapabilityLease,
+    runtime: DriverHandle,
+}
+
+impl VmFetchCapability {
+    pub(crate) fn new(
+        lease: agentos_driver_tokio::capability::CapabilityLease,
+        runtime: DriverHandle,
+    ) -> Self {
+        Self { lease, runtime }
+    }
+}
+
+impl std::ops::Deref for VmFetchCapability {
+    type Target = agentos_driver_tokio::capability::CapabilityLease;
+
+    fn deref(&self) -> &Self::Target {
+        &self.lease
+    }
+}
+
+impl Drop for VmFetchCapability {
+    fn drop(&mut self) {
+        let Some(vm_generation) = self.runtime.vm_generation() else {
+            return;
+        };
+        let capability_id = self.lease.id();
+        if let Err(error) = self
+            .runtime
+            .fairness()
+            .retire_capability(vm_generation, capability_id)
+        {
+            eprintln!(
+                "ERR_AGENTOS_FAIRNESS_RETIRE: vm-fetch capability={capability_id} vm_generation={vm_generation}: {error}"
+            );
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct VmFetchStreamState {
     pub(crate) raw_connection: bool,
@@ -1980,7 +2030,7 @@ pub(crate) struct VmFetchStreamState {
     pub(crate) kernel_pid: u32,
     pub(crate) socket_id: SocketId,
     pub(crate) read_readiness: Option<VmFetchReadinessRegistration>,
-    pub(crate) _capability: agentos_driver_tokio::capability::CapabilityLease,
+    pub(crate) _capability: VmFetchCapability,
     pub(crate) raw_buffer: Vec<u8>,
     pub(crate) decoded_buffer: VecDeque<u8>,
     pub(crate) body_mode: VmFetchBodyMode,
@@ -5162,5 +5212,68 @@ impl VmHandle {
             vm: self.clone(),
             process_id: process_id.to_owned(),
         })
+    }
+}
+
+#[cfg(test)]
+mod vm_fetch_capability_tests {
+    use super::*;
+    use agentos_driver_tokio::accounting::ResourceLimit;
+    use agentos_driver_tokio::capability::{CapabilityBackend, CapabilityKind, CapabilityRegistry};
+    use agentos_driver_tokio::fairness::FairBudget;
+
+    #[test]
+    fn closing_a_vm_fetch_socket_retires_its_capability_id() {
+        const GENERATION: u64 = 93;
+        let process = agentos_driver_tokio::TokioDriver::process(
+            &agentos_driver_tokio::DriverConfig::default(),
+        )
+        .expect("test process runtime")
+        .handle();
+        let resources = Arc::new(ResourceLedger::child(
+            format!("vm-fetch-capability-test-vm-{GENERATION}"),
+            [(
+                ResourceClass::Capabilities,
+                ResourceLimit::new(4, "limits.reactor.maxCapabilities"),
+            )],
+            Arc::clone(process.resources()),
+        ));
+        let runtime = process.scoped_for_vm(Arc::clone(&resources), GENERATION);
+        let capabilities = CapabilityRegistry::new(GENERATION, resources);
+
+        // A request opens one VM fetch socket and the guest accepts one
+        // connection, so their capability IDs alternate.
+        let mut fetch_ids = Vec::new();
+        for socket_id in 0..2 {
+            let fetch = capabilities
+                .reserve(CapabilityKind::TcpSocket)
+                .expect("reserve VM fetch capability")
+                .commit(CapabilityBackend::Kernel { socket_id })
+                .expect("commit VM fetch capability");
+            fetch_ids.push(fetch.id());
+            drop(VmFetchCapability::new(fetch, runtime.clone()));
+        }
+
+        // The fairness broker refuses work for an ID it has retired. An ID it
+        // has not retired is a gap that keeps its retired ranges from merging.
+        let waiter = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        for capability_id in fetch_ids {
+            let error = waiter
+                .block_on(runtime.fairness().acquire(
+                    GENERATION,
+                    capability_id,
+                    FairBudget::new(1, 1),
+                ))
+                .expect_err("a closed VM fetch socket must not take a fairness turn");
+            assert!(
+                error
+                    .to_string()
+                    .contains("ERR_AGENTOS_FAIRNESS_CAPABILITY_RETIRED"),
+                "{error}"
+            );
+        }
     }
 }

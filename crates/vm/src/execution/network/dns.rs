@@ -71,10 +71,14 @@ where
                     resolution.addresses(),
                     &dns,
                 );
-                let addresses = filter_dns_safe_ip_addrs(
-                    filter_dns_ip_addrs(resolution.addresses().to_vec(), family)?,
-                    &host,
-                )?;
+                let addresses = filter_dns_ip_addrs(resolution.addresses().to_vec(), family)?;
+                // A lookup of the `networkExemptEndpoint` host keeps addresses
+                // in the restricted ranges.
+                let addresses = if bridge.is_network_exempt_host(&vm_id, &host) {
+                    addresses
+                } else {
+                    filter_dns_safe_ip_addrs(addresses, &host)?
+                };
                 enforce_dns_result_limit(max_results.get(), addresses.len())?;
                 Ok(Value::Array(
                     addresses
@@ -737,7 +741,11 @@ where
                 )?,
                 family,
             )?;
-            let addresses = filter_dns_safe_ip_addrs(addresses, &hostname)?;
+            let addresses = if bridge.is_network_exempt_host(vm_id, &hostname) {
+                addresses
+            } else {
+                filter_dns_safe_ip_addrs(addresses, &hostname)?
+            };
             Ok(Value::Array(
                 addresses
                     .into_iter()

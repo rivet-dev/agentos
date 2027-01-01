@@ -1353,6 +1353,7 @@ fn serialize_create_vm_config_for_sidecar(
         native_root,
         listen: None,
         loopback_exempt_ports: config.loopback_exempt_ports.clone(),
+        network_exempt_endpoint: config.network_exempt_endpoint.clone(),
         // 0.3: the Node builtin allow-list moved from ConfigureVmRequest to
         // VM creation. `None` => engine default allow-list; `Some([..])` =>
         // exactly those (`Some([])` denies all). Platform/module-resolution

@@ -4840,13 +4840,13 @@ var Server = class {
 	_startHostCloseWait() {
 		this._hostCloseWaitStarted = true;
 	}
-	async _start(port, hostname) {
+	async _start(listenArgs) {
 		if (typeof NetServer === "undefined") {
 			throw new Error(
 				"http.createServer requires kernel-backed network bridge support",
 			);
 		}
-		debugBridgeNetwork("server listen start", this._serverId, port, hostname);
+		debugBridgeNetwork("server listen start", this._serverId, ...listenArgs);
 		const netServer = new NetServer({ allowHalfOpen: true });
 		this._netServer = netServer;
 		if (!this._refed) netServer.unref();
@@ -4898,26 +4898,20 @@ var Server = class {
 			};
 			netServer.once("listening", onListening);
 			netServer.once("error", onError);
-			netServer.listen(port ?? 0, hostname);
+			netServer.listen(...listenArgs);
 		});
 		this._address = netServer.address();
 		this.listening = true;
 		this._startHostCloseWait();
 		debugBridgeNetwork("server listening", this._serverId, this._address);
 	}
-	listen(portOrCb, hostOrCb, cb) {
-		const port = typeof portOrCb === "number" ? portOrCb : void 0;
-		const hostname = typeof hostOrCb === "string" ? hostOrCb : void 0;
+	listen(...args) {
+		// Takes every form net.Server#listen does: the net server parses the
+		// port (a number or a numeric string), host, backlog, path and options.
 		const callback =
-			typeof cb === "function"
-				? cb
-				: typeof hostOrCb === "function"
-					? hostOrCb
-					: typeof portOrCb === "function"
-						? portOrCb
-						: void 0;
+			typeof args[args.length - 1] === "function" ? args.pop() : void 0;
 		if (!this._listenPromise) {
-			this._listenPromise = this._start(port, hostname)
+			this._listenPromise = this._start(args)
 				.then(() => {
 					this._emit("listening");
 					callback?.call(this);

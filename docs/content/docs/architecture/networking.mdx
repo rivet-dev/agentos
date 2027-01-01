@@ -112,6 +112,8 @@ These are often conflated but are separate. They stack, and a request must pass 
 
 `loopbackExemptPorts` is a trusted exception for guest access to host-loopback services on the listed ports. It does not publish a VM listener or grant general external access. Permission checks and resolved-address restrictions still apply.
 
+`networkExemptEndpoint` is a trusted exception for one outbound TCP endpoint. A connect to exactly its host and port skips all three controls, and a DNS lookup of its host keeps addresses in the restricted ranges. The sidecar matches the host the guest asked for, not the address it resolved to, and resolves names only through the VM's configured DNS overrides and name servers, so guest code cannot point the exempt name at another address.
+
 ### Trust and ownership
 
 Every guest connect, listen, read, and write passes through sidecar ownership and kernel owner checks. Guest-to-guest loopback requires a VM-owned listener and the applicable permission checks. Scalar `network: "deny"` permits this VM-local path; explicit permission rules can restrict it. Host-loopback access from guest code is separate and still requires a loopback exemption plus the applied network policy. Long-lived waits must not block the sync-RPC path, so the stack uses stream events, bounded polling, and kernel socket waits with explicit timeouts.

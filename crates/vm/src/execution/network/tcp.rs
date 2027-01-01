@@ -3061,24 +3061,32 @@ where
         )?,
         family,
     )?;
-    let allowed = filter_tcp_connect_ip_addrs(
-        addresses.clone(),
-        host,
-        port,
-        context,
-        LoopbackTransport::Tcp,
-        refused_loopback_connect_error,
-    )?;
-    bridge.require_resolved_network_access(
-        vm_id,
-        NetworkOperation::Http,
-        &format_tcp_resource(host, port),
-        // Family fallback must not hide any DNS candidate from policy.
-        &addresses
-            .iter()
-            .map(|ip| format_tcp_resource(&ip.to_string(), port))
-            .collect::<Vec<_>>(),
-    )?;
+    // The VM's `networkExemptEndpoint` skips the restricted address ranges,
+    // the loopback ownership rule and the permission check. Every other
+    // target, another port on the same host included, keeps all three.
+    let allowed = if bridge.is_network_exempt_tcp(vm_id, host, port) {
+        addresses
+    } else {
+        let allowed = filter_tcp_connect_ip_addrs(
+            addresses.clone(),
+            host,
+            port,
+            context,
+            LoopbackTransport::Tcp,
+            refused_loopback_connect_error,
+        )?;
+        bridge.require_resolved_network_access(
+            vm_id,
+            NetworkOperation::Http,
+            &format_tcp_resource(host, port),
+            // Family fallback must not hide any DNS candidate from policy.
+            &addresses
+                .iter()
+                .map(|ip| format_tcp_resource(&ip.to_string(), port))
+                .collect::<Vec<_>>(),
+        )?;
+        allowed
+    };
     let ip = allowed
         .iter()
         .copied()

@@ -70,6 +70,10 @@ pub struct AgentOsConfig {
     pub software_registry: Option<crate::software_registry::SoftwareRegistryOptions>,
     /// Loopback ports exempt from the default outbound-to-host block.
     pub loopback_exempt_ports: Vec<u16>,
+    /// One host and port the VM always reaches over outbound TCP, whatever
+    /// the network permissions and restricted address ranges say (= TS
+    /// `networkExemptEndpoint`).
+    pub network_exempt_endpoint: Option<agentos_vm_config::NetworkExemptEndpoint>,
     /// Allowed Node.js builtins. Default: the hardened native-bridge set.
     pub allowed_node_builtins: Option<Vec<String>>,
     /// Opt in to a high-resolution monotonic clock for guest JavaScript.
@@ -162,6 +166,14 @@ impl AgentOsConfigBuilder {
 
     pub fn loopback_exempt_ports(mut self, ports: Vec<u16>) -> Self {
         self.config.loopback_exempt_ports = ports;
+        self
+    }
+
+    pub fn network_exempt_endpoint(mut self, host: impl Into<String>, port: u16) -> Self {
+        self.config.network_exempt_endpoint = Some(agentos_vm_config::NetworkExemptEndpoint {
+            host: host.into(),
+            port,
+        });
         self
     }
 

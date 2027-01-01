@@ -21,6 +21,15 @@ allowing guest listeners and guest loopback. A custom network rule set replaces
 the whole network scope; include local listen and loopback rules if they should
 remain allowed.
 
+Outbound connections to private, link-local, and cloud metadata addresses are
+refused even when the network scope allows them. When a VM must reach one such
+service, such as a control plane on a private address, set
+`networkExemptEndpoint: { host, port }` at creation. A TCP connection to exactly
+that host and port, and a DNS lookup of that host, skip the network permission
+check and the address restrictions. Every other host and port, including other
+ports on the same host, keeps the full policy. When `host` is a name, a guest
+that connects to one of its addresses directly is not exempt.
+
 ## Embedded API
 
 <CodeSnippet file="examples/embedded/permissions.ts" />

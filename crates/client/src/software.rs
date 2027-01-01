@@ -427,10 +427,12 @@ impl Drop for ProcessPackageCacheRoot {
     }
 }
 
+/// The entries found in a persistent cache folder, and how many of them had
+/// to be hashed because no stamp vouched for them.
 fn recover_package_cache(
     root: &Path,
     options: &ProcessPackageCacheOptions,
-) -> Result<BTreeMap<String, CachedPackageEntry>, ClientError> {
+) -> Result<(BTreeMap<String, CachedPackageEntry>, u64), ClientError> {
     let mut candidates = Vec::new();
     for entry in std::fs::read_dir(root)
         .map_err(|error| ClientError::PackageIo(format!("scan package cache directory: {error}")))?
@@ -445,6 +447,13 @@ fn recover_package_cache(
         if name.starts_with(".package-staging-") {
             if let Err(error) = std::fs::remove_file(&path) {
                 tracing::warn!(%error, cache_path = %path.display(), "failed to remove stale package cache staging file");
+            }
+            continue;
+        }
+        if let Some(package) = name.strip_suffix(VERIFIED_STAMP_SUFFIX) {
+            // A stamp outlives its package only after a crash mid-eviction.
+            if !root.join(package).exists() {
+                let _ = std::fs::remove_file(&path);
             }
             continue;
         }
@@ -478,20 +487,31 @@ fn recover_package_cache(
             path,
             format!("sha256:{digest_hex}"),
             metadata.len(),
+            file_stamp(&metadata),
         ));
     }
     candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
 
     let mut recovered = BTreeMap::new();
     let mut recovered_bytes = 0u64;
+    let mut hashed = 0u64;
     let total = candidates.len();
-    for (index, (_, path, expected_digest, size)) in candidates.into_iter().enumerate() {
+    for (index, (_, path, expected_digest, size, stamp)) in candidates.into_iter().enumerate() {
         let validation = (|| {
             enforce_package_size(size, options.max_bytes.min(DEFAULT_MAX_PACKAGE_BYTES))?;
-            let digest = digest_file_sync(&path, options.max_bytes)?;
-            verify_expected_digest(&digest, Some(&expected_digest))?;
+            // A file whose stamp still matches was hashed against its name
+            // before and has not been written, replaced or renamed since.
+            let stamped = stamp.as_deref().is_some_and(|stamp| stamp_vouches(&path, stamp));
+            if !stamped {
+                let digest = digest_file_sync(&path, options.max_bytes)?;
+                verify_expected_digest(&digest, Some(&expected_digest))?;
+                hashed += 1;
+            }
             let manifest = validate_package_file_sync(&path, size)?;
-            Ok::<_, ClientError>((digest, manifest))
+            if !stamped {
+                write_verified_stamp(&path);
+            }
+            Ok::<_, ClientError>((expected_digest.clone(), manifest))
         })();
         let (digest, manifest) = match validation {
             Ok(value) => value,
@@ -523,13 +543,91 @@ fn recover_package_cache(
             },
         );
     }
-    Ok(recovered)
+    Ok((recovered, hashed))
 }
 
 fn quarantine_invalid_cache_file(path: &Path, reason: &'static str) {
+    remove_verified_stamp(path);
     if let Err(error) = std::fs::remove_file(path) {
         tracing::error!(%error, %reason, cache_path = %path.display(), "failed to remove invalid package cache entry");
     }
+}
+
+/// The file beside a cached package that records it was hashed and matched
+/// its name: `<digest>.aospkg.verified`.
+const VERIFIED_STAMP_SUFFIX: &str = ".verified";
+
+fn verified_stamp_path(path: &Path) -> PathBuf {
+    let mut stamp = path.as_os_str().to_owned();
+    stamp.push(VERIFIED_STAMP_SUFFIX);
+    PathBuf::from(stamp)
+}
+
+/// What a stamp records of a cached package: its device, inode, size, and
+/// change and modification times. Writing the file, replacing it, renaming
+/// onto it or changing its mode changes the change time, so a stamp that
+/// still matches means the bytes hashed before are the bytes there now.
+/// Without these fields (not Unix) recovery always hashes.
+#[cfg(unix)]
+fn file_stamp(metadata: &std::fs::Metadata) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    Some(format!(
+        "v1 {} {} {} {}.{} {}.{}",
+        metadata.dev(),
+        metadata.ino(),
+        metadata.size(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+        metadata.mtime(),
+        metadata.mtime_nsec()
+    ))
+}
+
+#[cfg(not(unix))]
+fn file_stamp(_metadata: &std::fs::Metadata) -> Option<String> {
+    None
+}
+
+/// Whether the stamp beside `path` records `stamp`, the package's metadata
+/// now, and was written after the package last changed. File times move in
+/// coarse ticks, so a change in the tick the stamp was written in leaves the
+/// change time equal to the stamp's; such a stamp vouches for nothing and the
+/// file is hashed again, as Git does with a racily clean index entry.
+#[cfg(unix)]
+fn stamp_vouches(path: &Path, stamp: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let stamp_path = verified_stamp_path(path);
+    let (Ok(recorded), Ok(stamp_metadata), Ok(package)) = (
+        std::fs::read_to_string(&stamp_path),
+        std::fs::metadata(&stamp_path),
+        std::fs::metadata(path),
+    ) else {
+        return false;
+    };
+    recorded == stamp
+        && (stamp_metadata.mtime(), stamp_metadata.mtime_nsec()) > (package.ctime(), package.ctime_nsec())
+}
+
+#[cfg(not(unix))]
+fn stamp_vouches(_path: &Path, _stamp: &str) -> bool {
+    false
+}
+
+/// Records that the package at `path` was hashed and matched its name, so a
+/// later sidecar can skip hashing it again. Best effort: without a stamp the
+/// next recovery hashes the file.
+fn write_verified_stamp(path: &Path) {
+    let Some(stamp) = std::fs::metadata(path).ok().and_then(|metadata| file_stamp(&metadata))
+    else {
+        return;
+    };
+    if let Err(error) = std::fs::write(verified_stamp_path(path), stamp) {
+        tracing::warn!(%error, cache_path = %path.display(), "failed to record a verified package cache entry");
+    }
+}
+
+fn remove_verified_stamp(path: &Path) {
+    let _ = std::fs::remove_file(verified_stamp_path(path));
 }
 
 fn ensure_cache_disk_reserve(
@@ -585,7 +683,7 @@ impl ProcessPackageCache {
                     })?,
             ),
         };
-        let recovered = recover_package_cache(root.path(), &options)?;
+        let (recovered, _) = recover_package_cache(root.path(), &options)?;
         Ok(Self {
             acquisition_slots: Arc::new(Semaphore::new(options.max_concurrent_acquisitions)),
             options,
@@ -909,6 +1007,9 @@ impl ProcessPackageCache {
                 "make cached package immutable: {error}"
             )));
         }
+        // The copy was hashed as it was written, so it needs no hash when
+        // the next sidecar recovers the cache.
+        write_verified_stamp(&path);
         let artifact = Arc::new(CachedPackageArtifact {
             path,
             package_id: package.package_id,
@@ -974,6 +1075,7 @@ impl ProcessPackageCache {
                 .entries
                 .remove(&victim)
                 .expect("selected package cache victim must remain registered");
+            remove_verified_stamp(&entry.artifact.path);
             if let Err(error) = std::fs::remove_file(&entry.artifact.path) {
                 state.entries.insert(victim, entry);
                 return Err(ClientError::PackageIo(format!(
@@ -2052,6 +2154,78 @@ mod tests {
         assert_eq!(recovered.get(&digest).await.unwrap().digest, digest);
         assert!(!stale_staging.exists());
         assert!(!invalid.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn persistent_cache_skips_the_hash_of_an_unchanged_stamped_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let source = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(source.path(), test_package()).unwrap();
+        let mut options = test_cache_options();
+        options.root = Some(root.path().to_path_buf());
+        let cache = Arc::new(ProcessPackageCache::new(options.clone()).unwrap());
+        let installed = cache
+            .get_or_acquire(
+                String::from("source"),
+                None,
+                uncached_package(source.path().to_path_buf()),
+            )
+            .await
+            .unwrap();
+        let digest = installed.digest.clone();
+        let path = installed.path().to_path_buf();
+        drop(installed);
+        drop(cache);
+        // The insert hashed the copy and stamped it.
+        assert!(verified_stamp_path(&path).exists());
+
+        // File times move in coarse ticks. A stamp from the tick of the
+        // package's last change vouches for nothing; one from a later tick does.
+        let next_tick = || std::thread::sleep(Duration::from_millis(30));
+        let stamp_now = || {
+            std::fs::remove_file(verified_stamp_path(&path)).unwrap();
+            write_verified_stamp(&path);
+        };
+        next_tick();
+        stamp_now();
+        let (recovered, hashed) = recover_package_cache(root.path(), &options).unwrap();
+        assert!(recovered.contains_key(&digest));
+        assert_eq!(hashed, 0);
+
+        // A mode change moves the change time: hashed again, then stamped.
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions.clone()).unwrap();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        next_tick();
+        let (recovered, hashed) = recover_package_cache(root.path(), &options).unwrap();
+        assert!(recovered.contains_key(&digest));
+        assert_eq!(hashed, 1);
+        next_tick();
+        let (_, hashed) = recover_package_cache(root.path(), &options).unwrap();
+        assert_eq!(hashed, 0);
+
+        // Rewritten with other bytes of the same size: the stamp no longer
+        // matches, the hash fails and both files go.
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&path, bytes).unwrap();
+        let (recovered, _) = recover_package_cache(root.path(), &options).unwrap();
+        assert!(recovered.is_empty());
+        assert!(!path.exists());
+        assert!(!verified_stamp_path(&path).exists());
+
+        // A stamp whose package is gone is removed.
+        let orphan = root.path().join(format!("{}.aospkg.verified", "1".repeat(64)));
+        std::fs::write(&orphan, "v1").unwrap();
+        recover_package_cache(root.path(), &options).unwrap();
+        assert!(!orphan.exists());
     }
 
     #[test]
