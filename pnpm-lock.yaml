@@ -45,6 +45,11 @@ overrides:
 
 pnpmfileChecksum: sha256-SEnUwm6AFeob5DIJB/q7nwJGPinO5RVveyVjDzNYuIM=
 
+patchedDependencies:
+  util@0.12.5:
+    hash: 54b3399d7353e7604aa69383047c5c097de20603629699f95d9a9f5154d0b18d
+    path: patches/util@0.12.5.patch
+
 importers:
 
   .:
@@ -7712,7 +7717,7 @@ snapshots:
       is-nan: 1.3.2
       object-is: 1.1.6
       object.assign: 4.1.7
-      util: 0.12.5
+      util: 0.12.5(patch_hash=54b3399d7353e7604aa69383047c5c097de20603629699f95d9a9f5154d0b18d)
 
   assertion-error@2.0.1: {}
 
@@ -9223,7 +9228,7 @@ snapshots:
       timers-browserify: 2.0.12
       tty-browserify: 0.0.1
       url: 0.11.4
-      util: 0.12.5
+      util: 0.12.5(patch_hash=54b3399d7353e7604aa69383047c5c097de20603629699f95d9a9f5154d0b18d)
       vm-browserify: 1.1.2
 
   normalize-path@3.0.0: {}
@@ -10300,7 +10305,7 @@ snapshots:
 
   util-deprecate@1.0.2: {}
 
-  util@0.12.5:
+  util@0.12.5(patch_hash=54b3399d7353e7604aa69383047c5c097de20603629699f95d9a9f5154d0b18d):
     dependencies:
       inherits: 2.0.4
       is-arguments: 1.2.0
