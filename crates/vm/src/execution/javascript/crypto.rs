@@ -3,6 +3,8 @@ use super::super::*;
 const DEFAULT_SCRYPT_COST: u64 = 16_384;
 const DEFAULT_SCRYPT_BLOCK_SIZE: u32 = 8;
 const DEFAULT_SCRYPT_PARALLELIZATION: u32 = 1;
+/// Node's default scrypt `maxmem`.
+const DEFAULT_SCRYPT_MAXMEM_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JavascriptCryptoDigestAlgorithm {
@@ -23,6 +25,7 @@ struct JavascriptScryptOptions {
     block_size: Option<u32>,
     #[serde(alias = "p")]
     parallelization: Option<u32>,
+    maxmem: Option<u64>,
 }
 
 pub(crate) fn service_javascript_crypto_sync_rpc(
@@ -95,6 +98,7 @@ pub(crate) fn service_javascript_crypto_sync_rpc(
                     "crypto.pbkdf2 key length must fit within usize",
                 ))
             })?;
+            javascript_crypto_check_output_len(process, request, key_len, 1)?;
             let algorithm =
                 javascript_crypto_digest_algorithm(&request.args, 4, "crypto.pbkdf2 digest")?;
             let mut output = vec![0u8; key_len];
@@ -117,6 +121,7 @@ pub(crate) fn service_javascript_crypto_sync_rpc(
                     "crypto.scrypt key length must fit within usize",
                 ))
             })?;
+            javascript_crypto_check_output_len(process, request, key_len, 1)?;
             let options_json =
                 javascript_sync_rpc_arg_str(&request.args, 3, "crypto.scrypt options")?;
             let options: JavascriptScryptOptions =
@@ -136,17 +141,26 @@ pub(crate) fn service_javascript_crypto_sync_rpc(
                     "crypto.scrypt cost exceeds supported parameter range",
                 ))
             })?;
-            let params = ScryptParams::new(
-                log_n,
-                options.block_size.unwrap_or(DEFAULT_SCRYPT_BLOCK_SIZE),
+            let block_size = options.block_size.unwrap_or(DEFAULT_SCRYPT_BLOCK_SIZE);
+            let parallelization = options
+                .parallelization
+                .unwrap_or(DEFAULT_SCRYPT_PARALLELIZATION);
+            javascript_crypto_check_scrypt_memory(
+                process,
+                cost,
+                block_size,
+                parallelization,
+                // Like Node, a maxmem of 0 means the default.
                 options
-                    .parallelization
-                    .unwrap_or(DEFAULT_SCRYPT_PARALLELIZATION),
-                key_len,
-            )
-            .map_err(|error| {
-                VmError::InvalidState(format!("crypto.scrypt options are invalid: {error}"))
-            })?;
+                    .maxmem
+                    .filter(|maxmem| *maxmem != 0)
+                    .unwrap_or(DEFAULT_SCRYPT_MAXMEM_BYTES),
+            )?;
+            let params = ScryptParams::new(log_n, block_size, parallelization, key_len).map_err(
+                |error| {
+                    VmError::InvalidState(format!("crypto.scrypt options are invalid: {error}"))
+                },
+            )?;
             let mut output = vec![0u8; key_len];
             scrypt(&password, &salt, &params, &mut output)
                 .map_err(|error| VmError::Execution(format!("crypto.scrypt failed: {error}")))?;
@@ -172,7 +186,9 @@ pub(crate) fn service_javascript_crypto_sync_rpc(
         "crypto.generateKeyPairSync" => {
             service_javascript_crypto_generate_key_pair_sync_rpc(request)
         }
-        "crypto.generateKeySync" => service_javascript_crypto_generate_key_sync_rpc(request),
+        "crypto.generateKeySync" => {
+            service_javascript_crypto_generate_key_sync_rpc(process, request)
+        }
         "crypto.generatePrimeSync" => service_javascript_crypto_generate_prime_sync_rpc(request),
         "crypto.diffieHellman" => service_javascript_crypto_diffie_hellman_sync_rpc(request),
         "crypto.diffieHellmanGroup" => {
@@ -187,12 +203,103 @@ pub(crate) fn service_javascript_crypto_sync_rpc(
         "crypto.diffieHellmanSessionDestroy" => {
             service_javascript_crypto_diffie_hellman_session_destroy_sync_rpc(process, request)
         }
-        "crypto.subtle" => service_javascript_crypto_subtle_sync_rpc(request),
+        "crypto.subtle" => service_javascript_crypto_subtle_sync_rpc(process, request),
         _ => Err(VmError::InvalidState(format!(
             "unsupported JavaScript crypto sync RPC method {}",
             request.method
         ))),
     }
+}
+
+/// Room for the JSON fields around the key copies in a crypto response.
+const KEY_RESPONSE_ENVELOPE_BYTES: usize = 1024;
+
+/// A derived or generated key goes back to the guest base64-encoded in one
+/// bridge response, `copies` times (a generated secret also carries its JWK).
+/// The response has to fit both the method's declared response maximum and
+/// `limits.reactor.maxBridgeResponseBytes`. Check the guest-chosen length
+/// before allocating: a failed allocation aborts the sidecar and every VM on
+/// it, and a response over the maximum fails after the work is done.
+fn javascript_crypto_check_output_len(
+    process: &ActiveProcess,
+    request: &HostRpcRequest,
+    len: usize,
+    copies: usize,
+) -> Result<(), VmError> {
+    let needed = len
+        .div_ceil(3)
+        .saturating_mul(4)
+        .saturating_mul(copies)
+        .saturating_add(KEY_RESPONSE_ENVELOPE_BYTES);
+    let reactor_limit = process.limits.reactor.max_bridge_response_bytes;
+    if needed > reactor_limit {
+        return Err(VmError::Host(HostServiceError::limit(
+            "ERR_AGENTOS_RESOURCE_LIMIT",
+            "limits.reactor.maxBridgeResponseBytes",
+            reactor_limit as u64,
+            needed as u64,
+        )));
+    }
+    let contract = agentos_vm_host_interface::bridge_contract();
+    let declared = contract
+        .dispatch
+        .iter()
+        .filter(|(_, target)| target.method == request.method)
+        .map(|(name, _)| contract.response_max_bytes_for(name))
+        .min()
+        .unwrap_or(agentos_vm_host_interface::DEFAULT_BRIDGE_RESPONSE_MAX_BYTES);
+    if needed > declared {
+        return Err(VmError::Host(
+            HostServiceError::new(
+                "ERR_AGENTOS_RESOURCE_LIMIT",
+                format!(
+                    "{} response limit is {declared} bytes, observed {needed}; request a shorter key",
+                    request.method
+                ),
+            )
+            .with_details(json!({
+                "method": request.method,
+                "limit": declared,
+                "observed": needed,
+            })),
+        ));
+    }
+    Ok(())
+}
+
+/// Like Node (OpenSSL `EVP_PBE_scrypt`), scrypt needs `128 * r * (N + 2 + p)`
+/// bytes and refuses to run above `maxmem`. A guest can raise `maxmem`, so the
+/// sidecar also refuses anything above the VM's V8 heap limit.
+fn javascript_crypto_check_scrypt_memory(
+    process: &ActiveProcess,
+    cost: u64,
+    block_size: u32,
+    parallelization: u32,
+    maxmem: u64,
+) -> Result<(), VmError> {
+    let required =
+        128_u128 * u128::from(block_size) * (u128::from(cost) + 2 + u128::from(parallelization));
+    if required > u128::from(maxmem) {
+        return Err(VmError::Host(HostServiceError::new(
+            "ERR_CRYPTO_INVALID_SCRYPT_PARAMS",
+            format!("Invalid scrypt params: needs {required} bytes, maxmem is {maxmem}"),
+        )));
+    }
+    let heap_limit_mb = process
+        .limits
+        .js_runtime
+        .v8_heap_limit_mb
+        .unwrap_or(crate::core::limits::DEFAULT_V8_HEAP_LIMIT_MB);
+    let required_mb = required.div_ceil(1024 * 1024);
+    if required_mb > u128::from(heap_limit_mb) {
+        return Err(VmError::Host(HostServiceError::limit(
+            "ERR_AGENTOS_RESOURCE_LIMIT",
+            "limits.jsRuntime.v8HeapLimitMb",
+            u64::from(heap_limit_mb),
+            u64::try_from(required_mb).unwrap_or(u64::MAX),
+        )));
+    }
+    Ok(())
 }
 
 fn service_javascript_crypto_hash_create_sync_rpc(
@@ -735,6 +842,7 @@ fn service_javascript_crypto_generate_key_pair_sync_rpc(
 }
 
 fn service_javascript_crypto_generate_key_sync_rpc(
+    process: &ActiveProcess,
     request: &HostRpcRequest,
 ) -> Result<Value, VmError> {
     let key_type = javascript_sync_rpc_arg_str(&request.args, 0, "crypto.generateKeySync type")?;
@@ -752,6 +860,7 @@ fn service_javascript_crypto_generate_key_sync_rpc(
                 "crypto.generateKeySync options.length is required",
             ))
         })? as usize;
+    javascript_crypto_check_output_len(process, request, bit_length.div_ceil(8), 2)?;
     let mut raw = vec![0_u8; bit_length.div_ceil(8)];
     rand_bytes(&mut raw).map_err(javascript_crypto_openssl_error)?;
     let serialized = match key_type {
@@ -1023,7 +1132,10 @@ fn service_javascript_crypto_diffie_hellman_session_destroy_sync_rpc(
     Ok(Value::Null)
 }
 
-fn service_javascript_crypto_subtle_sync_rpc(request: &HostRpcRequest) -> Result<Value, VmError> {
+fn service_javascript_crypto_subtle_sync_rpc(
+    process: &ActiveProcess,
+    request: &HostRpcRequest,
+) -> Result<Value, VmError> {
     let raw = javascript_sync_rpc_arg_str(&request.args, 0, "crypto.subtle request")?;
     let parsed: Value = serde_json::from_str(raw).map_err(|error| {
         VmError::InvalidState(format!("crypto.subtle request must be valid JSON: {error}"))
@@ -1087,6 +1199,7 @@ fn service_javascript_crypto_subtle_sync_rpc(request: &HostRpcRequest) -> Result
                     "crypto.subtle.generateKey length is too large",
                 ))
             })?;
+            javascript_crypto_check_output_len(process, request, length_bytes, 3)?;
             let mut raw = vec![0_u8; length_bytes];
             rand_bytes(&mut raw).map_err(javascript_crypto_openssl_error)?;
             let key = javascript_crypto_serialize_subtle_secret_key(

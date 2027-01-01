@@ -561,6 +561,19 @@ pub struct BridgeContract {
     pub dispatch: BTreeMap<String, BridgeDispatchTarget>,
 }
 
+/// Response size of a bridge method that `responseMaxBytes` does not list.
+pub const DEFAULT_BRIDGE_RESPONSE_MAX_BYTES: usize = 256 * 1024;
+
+impl BridgeContract {
+    /// Declared response maximum of a bridge global such as `_cryptoPbkdf2`.
+    pub fn response_max_bytes_for(&self, name: &str) -> usize {
+        self.response_max_bytes
+            .get(name)
+            .copied()
+            .unwrap_or(DEFAULT_BRIDGE_RESPONSE_MAX_BYTES)
+    }
+}
+
 static BRIDGE_CONTRACT: OnceLock<BridgeContract> = OnceLock::new();
 
 pub fn bridge_contract() -> &'static BridgeContract {

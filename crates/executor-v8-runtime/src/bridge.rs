@@ -25,7 +25,6 @@ const MAX_CBOR_BRIDGE_DEPTH: usize = 64;
 const MAX_CBOR_BRIDGE_CONTAINER_ITEMS: usize = 100_000;
 const MAX_VM_CONTEXTS: usize = 1024;
 pub(crate) const MAX_PENDING_PROMISES: usize = 1024;
-const DEFAULT_BRIDGE_RESPONSE_MAX_BYTES: usize = 256 * 1024;
 const READ_RESPONSE_ENVELOPE_BYTES: usize = 4 * 1024;
 
 /// Initialize the codec from the AGENTOS_V8_CODEC environment variable.
@@ -2614,11 +2613,7 @@ pub(crate) fn declared_bridge_response_bytes(
             .unwrap_or(usize::MAX);
         return payload_bytes.saturating_add(READ_RESPONSE_ENVELOPE_BYTES);
     }
-    bridge_contract()
-        .response_max_bytes
-        .get(method)
-        .copied()
-        .unwrap_or(DEFAULT_BRIDGE_RESPONSE_MAX_BYTES)
+    bridge_contract().response_max_bytes_for(method)
 }
 
 fn bridge_response_declaration(
