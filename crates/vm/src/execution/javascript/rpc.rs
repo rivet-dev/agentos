@@ -1557,15 +1557,37 @@ where
         }
         let path =
             javascript_sync_rpc_path_arg(kernel, process, &request.args, 0, "module source path")?;
-        let bytes = kernel
-            .pread_file_for_process(
-                EXECUTION_DRIVER_NAME,
-                process.kernel_pid,
-                &path,
-                offset,
-                length as usize,
-            )
-            .map_err(kernel_error)?;
+        // A VFS pread can stop mid-file. Only return a short module chunk at EOF.
+        let length = length as usize;
+        let mut pread = |offset, count| {
+            let bytes = kernel
+                .pread_file_for_process(
+                    EXECUTION_DRIVER_NAME,
+                    process.kernel_pid,
+                    &path,
+                    offset,
+                    count,
+                )
+                .map_err(kernel_error)?;
+            if bytes.len() > count {
+                return Err(VmError::host(
+                    "EIO",
+                    "module read exceeded requested length",
+                ));
+            }
+            Ok(bytes)
+        };
+        let mut bytes = pread(offset, length)?;
+        while !bytes.is_empty() && bytes.len() < length {
+            let next = offset
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| VmError::host("EOVERFLOW", "module source offset overflow"))?;
+            let chunk = pread(next, length - bytes.len())?;
+            if chunk.is_empty() {
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         return Ok(HostServiceResponse::Raw(bytes));
     }
     if request.raw_bytes_args.contains_key(&usize::MAX) && request.method == "fs.readSync" {

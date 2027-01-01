@@ -8470,6 +8470,319 @@ mod prepared_request_tests {
         }
     }
 
+    /// `_loadFile(path, offset, maxBytes)` must coalesce mid-file short VFS
+    /// `pread` chunks until `maxBytes` or EOF, and fail closed if a backend
+    /// returns more bytes than requested or overflows the `u64` offset.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ranged_load_file_coalesces_partial_vfs_reads_and_rejects_oversized_reads() {
+        use crate::executor::backend::{
+            DirectHostReplyHandle, DirectHostReplyTarget, HostCallIdentity, HostCallReply,
+            HostServiceError,
+        };
+        use agentos_vm_kernel::mount_table::{MountOptions, MountedVirtualFileSystem};
+        use agentos_vm_kernel::vfs::{MemoryFileSystem, VfsResult, VirtualDirEntry, VirtualStat};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct Replies(Mutex<Vec<Result<HostCallReply, HostServiceError>>>);
+        impl DirectHostReplyTarget for Replies {
+            fn claim(&self, _: u64) -> Result<bool, HostServiceError> {
+                Ok(true)
+            }
+            fn respond(
+                &self,
+                _: u64,
+                _: bool,
+                reply: Result<HostCallReply, HostServiceError>,
+            ) -> Result<(), HostServiceError> {
+                self.0.lock().unwrap().push(reply);
+                Ok(())
+            }
+        }
+
+        struct PartialPreadFileSystem {
+            inner: MemoryFileSystem,
+            max_chunk: usize,
+            oversized: Arc<AtomicBool>,
+            pread_calls: Arc<AtomicUsize>,
+        }
+
+        impl VirtualFileSystem for PartialPreadFileSystem {
+            fn read_file(&mut self, path: &str) -> VfsResult<Vec<u8>> {
+                self.inner.read_file(path)
+            }
+            fn read_dir(&mut self, path: &str) -> VfsResult<Vec<String>> {
+                self.inner.read_dir(path)
+            }
+            fn read_dir_with_types(&mut self, path: &str) -> VfsResult<Vec<VirtualDirEntry>> {
+                self.inner.read_dir_with_types(path)
+            }
+            fn write_file(&mut self, path: &str, content: impl Into<Vec<u8>>) -> VfsResult<()> {
+                self.inner.write_file(path, content)
+            }
+            fn create_dir(&mut self, path: &str) -> VfsResult<()> {
+                self.inner.create_dir(path)
+            }
+            fn mkdir(&mut self, path: &str, recursive: bool) -> VfsResult<()> {
+                self.inner.mkdir(path, recursive)
+            }
+            fn exists(&self, path: &str) -> bool {
+                self.inner.exists(path)
+            }
+            fn stat(&mut self, path: &str) -> VfsResult<VirtualStat> {
+                self.inner.stat(path)
+            }
+            fn remove_file(&mut self, path: &str) -> VfsResult<()> {
+                self.inner.remove_file(path)
+            }
+            fn remove_dir(&mut self, path: &str) -> VfsResult<()> {
+                self.inner.remove_dir(path)
+            }
+            fn rename(&mut self, old_path: &str, new_path: &str) -> VfsResult<()> {
+                self.inner.rename(old_path, new_path)
+            }
+            fn realpath(&self, path: &str) -> VfsResult<String> {
+                self.inner.realpath(path)
+            }
+            fn symlink(&mut self, target: &str, link_path: &str) -> VfsResult<()> {
+                self.inner.symlink(target, link_path)
+            }
+            fn read_link(&self, path: &str) -> VfsResult<String> {
+                self.inner.read_link(path)
+            }
+            fn lstat(&self, path: &str) -> VfsResult<VirtualStat> {
+                self.inner.lstat(path)
+            }
+            fn link(&mut self, old_path: &str, new_path: &str) -> VfsResult<()> {
+                self.inner.link(old_path, new_path)
+            }
+            fn chmod(&mut self, path: &str, mode: u32) -> VfsResult<()> {
+                self.inner.chmod(path, mode)
+            }
+            fn chown(&mut self, path: &str, uid: u32, gid: u32) -> VfsResult<()> {
+                self.inner.chown(path, uid, gid)
+            }
+            fn utimes(&mut self, path: &str, atime_ms: u64, mtime_ms: u64) -> VfsResult<()> {
+                self.inner.utimes(path, atime_ms, mtime_ms)
+            }
+            fn truncate(&mut self, path: &str, length: u64) -> VfsResult<()> {
+                self.inner.truncate(path, length)
+            }
+            fn pread(&mut self, path: &str, offset: u64, length: usize) -> VfsResult<Vec<u8>> {
+                self.pread_calls.fetch_add(1, Ordering::Relaxed);
+                if self.oversized.load(Ordering::Relaxed) {
+                    return Ok(vec![b'x'; length + 1]);
+                }
+                if path == "/overflow.mjs" && offset == u64::MAX && length > 0 {
+                    return Ok(vec![b'a']);
+                }
+                self.inner.pread(path, offset, length.min(self.max_chunk))
+            }
+        }
+
+        const PROCESS_ID: &str = "ranged-partial-process";
+        let mut sidecar = test_sidecar();
+        let vm_id = create_test_vms(&mut sidecar, 1).await.remove(0);
+        insert_bound_resident_cleanup_fixture(
+            &mut sidecar,
+            &vm_id,
+            "ranged-partial",
+            PROCESS_ID,
+            true,
+            false,
+            None,
+        );
+        let source = b"export const value = 'coalesced';".to_vec();
+        let mut inner = MemoryFileSystem::new();
+        inner
+            .write_file("/mod.mjs", source.clone())
+            .expect("write partial module");
+        inner
+            .write_file("/overflow.mjs", b"x".to_vec())
+            .expect("write overflow module");
+        let oversized = Arc::new(AtomicBool::new(false));
+        let pread_calls = Arc::new(AtomicUsize::new(0));
+        sidecar
+            .vms
+            .get_mut(&vm_id)
+            .unwrap()
+            .kernel
+            .mount_boxed_filesystem_for_operator(
+                "/partial",
+                Box::new(MountedVirtualFileSystem::new(PartialPreadFileSystem {
+                    inner,
+                    max_chunk: 5,
+                    oversized: Arc::clone(&oversized),
+                    pread_calls: Arc::clone(&pread_calls),
+                })),
+                MountOptions::new("partial-test"),
+            )
+            .expect("mount partial pread filesystem");
+        let vm = sidecar.vms.handle(&vm_id).expect("VM handle");
+        let (generation, pid) = vm
+            .try_read("get live process identity", |vm| {
+                (vm.generation, vm.active_processes[PROCESS_ID].kernel_pid)
+            })
+            .unwrap();
+
+        async fn invoke(
+            sidecar: &mut VmManager<LocalBridge>,
+            vm_id: &str,
+            vm: crate::state::VmHandle,
+            identity: HostCallIdentity,
+            path: &str,
+            offset: u64,
+            max_bytes: u64,
+        ) -> Result<HostCallReply, HostServiceError> {
+            let replies = Arc::new(Replies::default());
+            let reply = DirectHostReplyHandle::new(identity, replies.clone(), 128 * 1024).unwrap();
+            let raw_bytes_args = std::collections::HashMap::from([(usize::MAX, Vec::new())]);
+            sidecar
+                .prepare_owned_host_rpc(
+                    vm_id,
+                    PROCESS_ID,
+                    &[],
+                    vm,
+                    ExecutionHostCall {
+                        request: crate::executor::HostRpcRequest {
+                            id: identity.call_id,
+                            method: "_loadFile".to_owned(),
+                            args: vec![
+                                serde_json::json!(path),
+                                serde_json::json!(offset),
+                                serde_json::json!(max_bytes),
+                            ],
+                            raw_bytes_args,
+                        },
+                        reply,
+                    },
+                )
+                .await
+                .expect("settle ranged load");
+            let mut replies = replies.0.lock().unwrap();
+            assert_eq!(replies.len(), 1);
+            replies.pop().unwrap()
+        }
+
+        let call_id = |id| HostCallIdentity {
+            generation,
+            pid,
+            call_id: id,
+        };
+
+        // Coalesces 5 + 5 + 2 into the exact 12-byte prefix.
+        pread_calls.store(0, Ordering::Relaxed);
+        match invoke(
+            &mut sidecar,
+            &vm_id,
+            vm.clone(),
+            call_id(1),
+            "/partial/mod.mjs",
+            0,
+            12,
+        )
+        .await
+        .expect("coalesced prefix")
+        {
+            HostCallReply::Raw(bytes) => assert_eq!(bytes, source[..12]),
+            other => panic!("expected raw bytes, got {other:?}"),
+        }
+        assert_eq!(pread_calls.load(Ordering::Relaxed), 3);
+
+        // Coalesces remaining 21 bytes (5 + 5 + 5 + 5 + 1) and stops cleanly at EOF.
+        pread_calls.store(0, Ordering::Relaxed);
+        match invoke(
+            &mut sidecar,
+            &vm_id,
+            vm.clone(),
+            call_id(2),
+            "/partial/mod.mjs",
+            12,
+            64 * 1024,
+        )
+        .await
+        .expect("coalesced tail")
+        {
+            HostCallReply::Raw(bytes) => assert_eq!(bytes, source[12..]),
+            other => panic!("expected raw bytes, got {other:?}"),
+        }
+        assert_eq!(pread_calls.load(Ordering::Relaxed), 6);
+
+        // Zero-length read preserves path/permission checks and returns empty.
+        pread_calls.store(0, Ordering::Relaxed);
+        match invoke(
+            &mut sidecar,
+            &vm_id,
+            vm.clone(),
+            call_id(3),
+            "/partial/mod.mjs",
+            0,
+            0,
+        )
+        .await
+        .expect("zero-length read")
+        {
+            HostCallReply::Raw(bytes) => assert!(bytes.is_empty()),
+            other => panic!("expected raw bytes, got {other:?}"),
+        }
+        assert_eq!(pread_calls.load(Ordering::Relaxed), 1);
+
+        // Direct EOF read stops without looping.
+        pread_calls.store(0, Ordering::Relaxed);
+        match invoke(
+            &mut sidecar,
+            &vm_id,
+            vm.clone(),
+            call_id(4),
+            "/partial/mod.mjs",
+            source.len() as u64,
+            64 * 1024,
+        )
+        .await
+        .expect("eof read")
+        {
+            HostCallReply::Raw(bytes) => assert!(bytes.is_empty()),
+            other => panic!("expected raw bytes, got {other:?}"),
+        }
+        assert_eq!(pread_calls.load(Ordering::Relaxed), 1);
+
+        // Oversized VFS reply fails closed with EIO instead of underflowing remaining bytes.
+        oversized.store(true, Ordering::Relaxed);
+        assert_eq!(
+            invoke(
+                &mut sidecar,
+                &vm_id,
+                vm.clone(),
+                call_id(5),
+                "/partial/mod.mjs",
+                0,
+                10,
+            )
+            .await
+            .expect_err("oversized pread must fail closed")
+            .code,
+            "EIO"
+        );
+        oversized.store(false, Ordering::Relaxed);
+
+        // Offset overflow on continuation fails closed with EOVERFLOW.
+        assert_eq!(
+            invoke(
+                &mut sidecar,
+                &vm_id,
+                vm.clone(),
+                call_id(6),
+                "/partial/overflow.mjs",
+                u64::MAX,
+                10,
+            )
+            .await
+            .expect_err("offset overflow must fail closed")
+            .code,
+            "EOVERFLOW"
+        );
+    }
+
     #[test]
     fn request_completion_transfers_extension_ownership_to_detached_children() {
         let mut sidecar = test_sidecar();
